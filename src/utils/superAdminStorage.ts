@@ -2,7 +2,6 @@ import { BusinessListing, PlatformUserAccount, SuspiciousListingReport } from '.
 
 const USERS_STORAGE_KEY = 'afritrade_platform_users_v2';
 const REPORTS_STORAGE_KEY = 'afritrade_reports_v2';
-export const MASTER_ADMIN_PASSKEY = 'AFRI-ADMIN-2026';
 
 export function generateRandomPin(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -24,7 +23,7 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
     console.warn('Failed to parse stored platform users:', e);
   }
 
-  // Ensure default super admin exists
+  // Ensure default super admin profile record exists (passkey is managed server-side)
   const hasSuperAdmin = storedUsers.some((u) => u.role === 'super_admin');
   if (!hasSuperAdmin) {
     const defaultSuperAdmin: PlatformUserAccount = {
@@ -37,10 +36,9 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
       country: 'South Africa',
       countryCode: 'ZA',
       organizationName: 'AfriTrade OS Sovereign Trust Authority',
-      securityPin: MASTER_ADMIN_PASSKEY,
       createdAt: '2026-01-01T00:00:00.000Z',
       lastLoginAt: new Date().toISOString(),
-      notes: 'Master Super Admin with root access to all directory data, user permissions, and AfCFTA compliance.',
+      notes: 'Master Super Admin authenticated via server governance passcode.',
     };
     storedUsers.unshift(defaultSuperAdmin);
   }
@@ -65,7 +63,7 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
       const newMerchantUser: PlatformUserAccount = {
         id: `usr-merch-${biz.id}`,
         name: biz.verification.registeredEntityName || biz.name,
-        email: biz.email || 'contact@enterprise.com',
+        email: biz.email || 'contact@afritradeos.co.za',
         phone: biz.whatsappNumber || biz.phone || '+244 923 000 000',
         role: 'merchant',
         status: 'active',

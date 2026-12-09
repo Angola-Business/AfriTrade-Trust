@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -12,7 +13,14 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const httpServer = http.createServer(app);
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
+
+// Baseline security headers (allow AI Studio preview iframe framing without wildcard CORS)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 const geminiKey = process.env.GEMINI_API_KEY;
 const openrouterKey = process.env.Openrouter_api || process.env.OPENROUTER_API_KEY;
@@ -20,6 +28,106 @@ const openAIKey = process.env.OpenAI_key || process.env.OPENAI_API_KEY;
 const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.Supabase_project_url || process.env.SUPABASE_URL || '';
 const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.Supabase_anon_key || process.env.Supabase_publishable_key || process.env.SUPABASE_ANON_KEY || '';
 const mapsApiKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
+
+// Server-side Super Admin credential & token store
+const adminPasscodeEnv = (process.env.ADMIN_PASSCODE || '').trim();
+const sessionSecret = (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+let claimedAdminSalt: string | null = null;
+let claimedAdminHash: Buffer | null = null;
+let adminSessionEpoch = 1;
+const revokedAdminTokenIds = new Set<string>();
+
+interface AdminTokenPayload {
+  sub: string;
+  role: 'super_admin';
+  epoch: number;
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function hashPasscodeScrypt(passcode: string, saltHex: string): Buffer {
+  return crypto.scryptSync(passcode, saltHex, 64);
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function base64UrlDecode(input: string): string {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
+  return Buffer.from(padded, 'base64').toString('utf8');
+}
+
+function signAdminToken(subject: string, ttlSeconds = 14400): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payloadObj: AdminTokenPayload = {
+    sub: subject,
+    role: 'super_admin',
+    epoch: adminSessionEpoch,
+    jti: crypto.randomUUID(),
+    iat: now,
+    exp: now + ttlSeconds,
+  };
+  const payload = base64UrlEncode(JSON.stringify(payloadObj));
+  const signature = base64UrlEncode(
+    crypto.createHmac('sha256', sessionSecret).update(`${header}.${payload}`).digest()
+  );
+  return `${header}.${payload}.${signature}`;
+}
+
+function verifyAdminToken(token: string): AdminTokenPayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [header, payload, sig] = parts;
+    const expectedSig = base64UrlEncode(
+      crypto.createHmac('sha256', sessionSecret).update(`${header}.${payload}`).digest()
+    );
+    if (!timingSafeEqualStrings(sig, expectedSig)) return null;
+
+    const decoded = JSON.parse(base64UrlDecode(payload)) as AdminTokenPayload;
+    const now = Math.floor(Date.now() / 1000);
+    if (
+      decoded.role !== 'super_admin' ||
+      decoded.epoch !== adminSessionEpoch ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp <= now ||
+      !decoded.jti ||
+      revokedAdminTokenIds.has(decoded.jti)
+    ) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const token = authHeader.slice(7).trim();
+  const payload = verifyAdminToken(token);
+  if (!payload) {
+    return res.status(401).json({ error: 'Invalid or expired session token' });
+  }
+  (req as any).adminUser = payload;
+  next();
+}
 
 const ai = geminiKey
   ? new GoogleGenAI({
@@ -45,6 +153,127 @@ app.get('/api/health', (_req, res) => {
     timestamp: new Date().toISOString(),
     version: '2.2.0-realtime',
   });
+});
+
+// Super Admin Governance Authentication Endpoints
+app.get('/api/admin/status', (_req, res) => {
+  const mode = adminPasscodeEnv ? 'env' : claimedAdminHash ? 'claimed' : 'unclaimed';
+  res.json({
+    configured: mode !== 'unclaimed',
+    mode,
+  });
+});
+
+app.post('/api/admin/claim', (req, res) => {
+  if (adminPasscodeEnv || claimedAdminHash) {
+    return res.status(409).json({ error: 'Admin passcode is already configured. Please sign in.' });
+  }
+  const rawPasskey = typeof req.body?.passkey === 'string' ? req.body.passkey.trim() : '';
+  if (rawPasskey.length < 8 || rawPasskey.length > 128) {
+    return res.status(400).json({ error: 'Passcode must be between 8 and 128 characters.' });
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  claimedAdminSalt = salt;
+  claimedAdminHash = hashPasscodeScrypt(rawPasskey, salt);
+
+  const token = signAdminToken('admin-claimed');
+  return res.json({
+    token,
+    expiresIn: 14400,
+    mode: 'claimed',
+  });
+});
+
+app.post('/api/admin/login', async (req, res) => {
+  try {
+    const rawPasskey = typeof req.body?.passkey === 'string' ? req.body.passkey.trim() : '';
+    const supabaseAccessToken =
+      typeof req.body?.supabaseAccessToken === 'string' ? req.body.supabaseAccessToken.trim() : '';
+
+    // Option 1: Verify active Supabase super_admin session if supplied
+    if (supabaseAccessToken && supabaseUrl && supabaseAnonKey) {
+      const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+        headers: {
+          Authorization: `Bearer ${supabaseAccessToken}`,
+          apikey: supabaseAnonKey,
+        },
+      });
+      if (userRes.ok) {
+        const authUser = await userRes.json();
+        if (authUser?.id) {
+          const roleRes = await fetch(
+            `${supabaseUrl}/rest/v1/platform_users?auth_user_id=eq.${encodeURIComponent(authUser.id)}&select=role,status&limit=1`,
+            {
+              headers: {
+                Authorization: `Bearer ${supabaseAccessToken}`,
+                apikey: supabaseAnonKey,
+              },
+            }
+          );
+          if (roleRes.ok) {
+            const rows = await roleRes.json();
+            if (Array.isArray(rows) && rows[0]?.role === 'super_admin' && rows[0]?.status === 'active') {
+              const token = signAdminToken(`supabase:${authUser.id}`);
+              return res.json({ token, expiresIn: 14400 });
+            }
+          }
+        }
+      }
+      if (!rawPasskey) {
+        return res.status(403).json({ error: 'Signed-in account does not hold active super_admin clearance.' });
+      }
+    }
+
+    // Option 2: Verify server passcode (env ADMIN_PASSCODE overrides any claimed passcode)
+    if (adminPasscodeEnv) {
+      if (!rawPasskey || !timingSafeEqualStrings(rawPasskey, adminPasscodeEnv)) {
+        return res.status(401).json({ error: 'Invalid Admin Passkey. Access Denied.' });
+      }
+      const token = signAdminToken('admin-env');
+      return res.json({ token, expiresIn: 14400 });
+    }
+
+    if (claimedAdminHash && claimedAdminSalt) {
+      if (!rawPasskey) {
+        return res.status(401).json({ error: 'Invalid Admin Passkey. Access Denied.' });
+      }
+      const candidateHash = hashPasscodeScrypt(rawPasskey, claimedAdminSalt);
+      if (!crypto.timingSafeEqual(candidateHash, claimedAdminHash)) {
+        return res.status(401).json({ error: 'Invalid Admin Passkey. Access Denied.' });
+      }
+      const token = signAdminToken('admin-claimed');
+      return res.json({ token, expiresIn: 14400 });
+    }
+
+    return res.status(409).json({
+      error: 'Admin governance passcode has not been initialized yet. Complete first-run setup.',
+    });
+  } catch (err) {
+    console.error('Error in /api/admin/login:', err);
+    return res.status(500).json({ error: 'Authentication verification failed' });
+  }
+});
+
+app.get('/api/admin/verify', requireAdminAuth, (req, res) => {
+  const adminUser = (req as any).adminUser as AdminTokenPayload;
+  res.json({
+    authenticated: true,
+    sub: adminUser.sub,
+    exp: adminUser.exp,
+  });
+});
+
+app.post('/api/admin/logout', requireAdminAuth, (req, res) => {
+  const adminUser = (req as any).adminUser as AdminTokenPayload;
+  revokedAdminTokenIds.add(adminUser.jti);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/rotate-sessions', requireAdminAuth, (_req, res) => {
+  adminSessionEpoch += 1;
+  revokedAdminTokenIds.clear();
+  res.json({ ok: true, rotatedAt: new Date().toISOString() });
 });
 
 // Cloud Real-time configuration endpoint for frontend client
@@ -104,8 +333,12 @@ app.post('/api/maps/geocode', async (req, res) => {
 app.post('/api/maps/route-distance', async (req, res) => {
   try {
     const { origin, destination } = req.body;
-    if (!origin?.lat || !origin?.lng || !destination?.lat || !destination?.lng) {
-      return res.status(400).json({ error: 'Origin and destination coordinates are required' });
+    const oLat = Number(origin?.lat);
+    const oLng = Number(origin?.lng);
+    const dLat = Number(destination?.lat);
+    const dLng = Number(destination?.lng);
+    if (!Number.isFinite(oLat) || !Number.isFinite(oLng) || !Number.isFinite(dLat) || !Number.isFinite(dLng)) {
+      return res.status(400).json({ error: 'Valid origin and destination coordinates are required' });
     }
     if (!mapsApiKey) {
       return res.status(503).json({ error: 'Google Maps API key not configured' });
@@ -120,10 +353,10 @@ app.post('/api/maps/route-distance', async (req, res) => {
       },
       body: JSON.stringify({
         origin: {
-          location: { latLng: { latitude: Number(origin.lat), longitude: Number(origin.lng) } },
+          location: { latLng: { latitude: oLat, longitude: oLng } },
         },
         destination: {
-          location: { latLng: { latitude: Number(destination.lat), longitude: Number(destination.lng) } },
+          location: { latLng: { latitude: dLat, longitude: dLng } },
         },
         travelMode: 'DRIVE',
         routingPreference: 'TRAFFIC_AWARE',

@@ -17,20 +17,28 @@ interface TradeActivityFeedProps {
 }
 
 export const TradeActivityFeed: React.FC<TradeActivityFeedProps> = ({
-  initialActivities = [],
+  initialActivities,
   onSelectBusiness,
   onSelectRFQ,
 }) => {
   const [activities, setActivities] = useState<TradeActivityItem[]>(() => {
+    if (Array.isArray(initialActivities)) return initialActivities;
     try {
       const saved = localStorage.getItem('afritrade_trade_activities');
-      return saved ? JSON.parse(saved) : (initialActivities || []);
+      return saved ? JSON.parse(saved) : [];
     } catch {
-      return initialActivities || [];
+      return [];
     }
   });
   const [selectedFilter, setSelectedFilter] = useState<string>('all');
   const [isLive, setIsLive] = useState<boolean>(true);
+
+  // Sync with parent live activity updates whenever stream is active
+  useEffect(() => {
+    if (isLive && Array.isArray(initialActivities)) {
+      setActivities(initialActivities);
+    }
+  }, [initialActivities, isLive]);
 
   // Sync activities to localStorage
   useEffect(() => {

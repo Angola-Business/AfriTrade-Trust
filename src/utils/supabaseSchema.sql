@@ -455,6 +455,9 @@ declare
 begin
   user_name := coalesce(new.raw_user_meta_data->>'name', split_part(new.email, '@', 1));
   user_role := coalesce(new.raw_user_meta_data->>'role', 'buyer');
+  if user_role not in ('merchant', 'buyer') then
+    user_role := 'buyer';
+  end if;
   user_country := coalesce(new.raw_user_meta_data->>'country', 'Pan-Africa');
   user_org := new.raw_user_meta_data->>'organization';
   user_biz_id := new.raw_user_meta_data->>'business_id';
@@ -496,8 +499,69 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_auth_user_signup();
 
+-- 4.5 Prevent non-admin users from escalating their own role or account status
+create or replace function public.prevent_platform_user_escalation()
+returns trigger as $$
+begin
+  if current_user in ('postgres', 'supabase_admin') or public.is_super_admin() then
+    return new;
+  end if;
+
+  if new.role is distinct from old.role then
+    raise exception 'Only a super_admin may modify user role';
+  end if;
+
+  if new.status is distinct from old.status then
+    raise exception 'Only a super_admin may modify account status';
+  end if;
+
+  if new.auth_user_id is distinct from old.auth_user_id then
+    raise exception 'auth_user_id is immutable';
+  end if;
+
+  return new;
+end;
+$$ language plpgsql security definer;
+
+drop trigger if exists guard_platform_user_escalation on public.platform_users;
+create trigger guard_platform_user_escalation
+  before update on public.platform_users
+  for each row execute function public.prevent_platform_user_escalation();
+
+-- 4.6 Server-side Security PIN verification RPC (avoids exposing security_pin column publicly)
+create or replace function public.verify_business_pin(p_business_id text, p_pin text)
+returns boolean as $$
+declare
+  stored_pin text;
+  clean_expected text;
+  clean_entered text;
+  expected_digits text;
+begin
+  if p_business_id is null or p_pin is null or length(trim(p_pin)) = 0 then
+    return false;
+  end if;
+
+  select security_pin into stored_pin
+  from public.businesses
+  where id = p_business_id;
+
+  if stored_pin is null or length(trim(stored_pin)) = 0 then
+    return false;
+  end if;
+
+  clean_expected := upper(trim(stored_pin));
+  clean_entered := upper(trim(p_pin));
+  expected_digits := regexp_replace(clean_expected, '[^0-9]', '', 'g');
+
+  return (
+    clean_entered = clean_expected
+    or (length(expected_digits) >= 4 and clean_entered = expected_digits)
+  );
+end;
+$$ language plpgsql security definer;
+
 -- ==============================================================================
--- 5. ROW LEVEL SECURITY (RLS) POLICIES
+-- 5. ROW LEVEL SECURITY (RLS) POLICIES (STRICT & IDEMPOTENT)
 -- ==============================================================================
 
 alter table public.businesses enable row level security;
@@ -514,108 +578,263 @@ create or replace function public.is_super_admin()
 returns boolean as $$
 begin
   return (
-    auth.jwt() ->> 'role' = 'super_admin'
+    auth.role() = 'service_role'
+    or (auth.jwt() -> 'app_metadata' ->> 'role') = 'super_admin'
     or exists (
       select 1 from public.platform_users
       where (auth_user_id = auth.uid() or id = auth.uid()::text)
-      and role = 'super_admin'
+        and role = 'super_admin'
+        and status = 'active'
     )
   );
 end;
 $$ language plpgsql security definer;
 
 -- 5.1 Businesses Policies
+drop policy if exists "Allow public discovery of businesses" on public.businesses;
+drop policy if exists "Allow creation of business listings" on public.businesses;
+drop policy if exists "Allow business update" on public.businesses;
+drop policy if exists "Allow super admin to delete businesses" on public.businesses;
+
 create policy "Allow public discovery of businesses"
   on public.businesses for select
   using (true);
 
 create policy "Allow creation of business listings"
   on public.businesses for insert
-  with check (true);
+  with check (
+    auth.role() = 'authenticated'
+    and (owner_id = auth.uid() or public.is_super_admin())
+  );
 
 create policy "Allow business update"
   on public.businesses for update
-  using (true);
+  using (owner_id = auth.uid() or public.is_super_admin())
+  with check (owner_id = auth.uid() or public.is_super_admin());
 
 create policy "Allow super admin to delete businesses"
   on public.businesses for delete
-  using (true);
+  using (owner_id = auth.uid() or public.is_super_admin());
 
 -- 5.2 Products Policies
+drop policy if exists "Allow public discovery of products" on public.products;
+drop policy if exists "Allow management of products" on public.products;
+drop policy if exists "Allow business owners to insert products" on public.products;
+drop policy if exists "Allow business owners to update products" on public.products;
+drop policy if exists "Allow business owners to delete products" on public.products;
+
 create policy "Allow public discovery of products"
   on public.products for select
-  using (true);
+  using (
+    is_active = true
+    or exists (
+      select 1 from public.businesses b
+      where b.id = business_id and b.owner_id = auth.uid()
+    )
+    or public.is_super_admin()
+  );
 
-create policy "Allow management of products"
-  on public.products for all
-  using (true);
+create policy "Allow business owners to insert products"
+  on public.products for insert
+  with check (
+    exists (
+      select 1 from public.businesses b
+      where b.id = business_id and b.owner_id = auth.uid()
+    )
+    or public.is_super_admin()
+  );
+
+create policy "Allow business owners to update products"
+  on public.products for update
+  using (
+    exists (
+      select 1 from public.businesses b
+      where b.id = business_id and b.owner_id = auth.uid()
+    )
+    or public.is_super_admin()
+  )
+  with check (
+    exists (
+      select 1 from public.businesses b
+      where b.id = business_id and b.owner_id = auth.uid()
+    )
+    or public.is_super_admin()
+  );
+
+create policy "Allow business owners to delete products"
+  on public.products for delete
+  using (
+    exists (
+      select 1 from public.businesses b
+      where b.id = business_id and b.owner_id = auth.uid()
+    )
+    or public.is_super_admin()
+  );
 
 -- 5.3 Sourcing Requests / RFQs Policies
+drop policy if exists "Allow public read of open RFQs" on public.sourcing_requests;
+drop policy if exists "Allow posting of RFQs" on public.sourcing_requests;
+drop policy if exists "Allow update of RFQs" on public.sourcing_requests;
+drop policy if exists "Allow deletion of RFQs" on public.sourcing_requests;
+
 create policy "Allow public read of open RFQs"
   on public.sourcing_requests for select
-  using (true);
+  using (status = 'open' or buyer_id = auth.uid() or public.is_super_admin());
 
 create policy "Allow posting of RFQs"
   on public.sourcing_requests for insert
-  with check (true);
+  with check (
+    auth.role() = 'authenticated'
+    and (buyer_id = auth.uid() or public.is_super_admin())
+  );
 
 create policy "Allow update of RFQs"
   on public.sourcing_requests for update
-  using (true);
+  using (buyer_id = auth.uid() or public.is_super_admin())
+  with check (buyer_id = auth.uid() or public.is_super_admin());
 
 create policy "Allow deletion of RFQs"
   on public.sourcing_requests for delete
-  using (true);
+  using (buyer_id = auth.uid() or public.is_super_admin());
 
 -- 5.4 Quotations Policies
+drop policy if exists "Allow read of quotations" on public.quotations;
+drop policy if exists "Allow submission of quotations" on public.quotations;
+drop policy if exists "Allow update of quotations" on public.quotations;
+drop policy if exists "Allow deletion of quotations" on public.quotations;
+
 create policy "Allow read of quotations"
   on public.quotations for select
-  using (true);
+  using (
+    supplier_user_id = auth.uid()
+    or exists (
+      select 1 from public.businesses b
+      where b.id = supplier_id and b.owner_id = auth.uid()
+    )
+    or exists (
+      select 1 from public.sourcing_requests r
+      where r.id = rfq_id and r.buyer_id = auth.uid()
+    )
+    or public.is_super_admin()
+  );
 
 create policy "Allow submission of quotations"
   on public.quotations for insert
-  with check (true);
+  with check (
+    auth.role() = 'authenticated'
+    and (supplier_user_id = auth.uid() or public.is_super_admin())
+  );
 
 create policy "Allow update of quotations"
   on public.quotations for update
-  using (true);
+  using (supplier_user_id = auth.uid() or public.is_super_admin())
+  with check (supplier_user_id = auth.uid() or public.is_super_admin());
+
+create policy "Allow deletion of quotations"
+  on public.quotations for delete
+  using (supplier_user_id = auth.uid() or public.is_super_admin());
 
 -- 5.5 Business Reviews Policies
+drop policy if exists "Allow public read of published reviews" on public.business_reviews;
+drop policy if exists "Allow submission of reviews" on public.business_reviews;
+drop policy if exists "Allow update of reviews" on public.business_reviews;
+drop policy if exists "Allow deletion of reviews" on public.business_reviews;
+
 create policy "Allow public read of published reviews"
   on public.business_reviews for select
-  using (true);
+  using (status = 'published' or user_id = auth.uid() or public.is_super_admin());
 
 create policy "Allow submission of reviews"
   on public.business_reviews for insert
-  with check (true);
+  with check (
+    auth.role() = 'authenticated'
+    and (user_id = auth.uid() or public.is_super_admin())
+  );
 
 create policy "Allow update of reviews"
   on public.business_reviews for update
-  using (true);
+  using (user_id = auth.uid() or public.is_super_admin())
+  with check (user_id = auth.uid() or public.is_super_admin());
+
+create policy "Allow deletion of reviews"
+  on public.business_reviews for delete
+  using (user_id = auth.uid() or public.is_super_admin());
 
 -- 5.6 Suspicious Listing Reports Policies
+drop policy if exists "Allow whistleblowers to submit fraud reports anonymously" on public.suspicious_reports;
+drop policy if exists "Allow super admin to view and audit reports" on public.suspicious_reports;
+drop policy if exists "Allow super admin to manage reports" on public.suspicious_reports;
+drop policy if exists "Allow super admin to delete reports" on public.suspicious_reports;
+
 create policy "Allow whistleblowers to submit fraud reports anonymously"
   on public.suspicious_reports for insert
-  with check (true);
+  with check (
+    status = 'investigating'
+    and admin_notes is null
+    and (reporter_id is null or reporter_id = auth.uid())
+  );
 
 create policy "Allow super admin to view and audit reports"
   on public.suspicious_reports for select
-  using (true);
+  using (
+    public.is_super_admin()
+    or (reporter_id is not null and reporter_id = auth.uid())
+  );
 
 create policy "Allow super admin to manage reports"
   on public.suspicious_reports for update
-  using (true);
+  using (public.is_super_admin())
+  with check (public.is_super_admin());
+
+create policy "Allow super admin to delete reports"
+  on public.suspicious_reports for delete
+  using (public.is_super_admin());
 
 -- 5.7 Platform Users Policies
+drop policy if exists "Allow discovery of platform users" on public.platform_users;
+drop policy if exists "Allow management of platform user profiles" on public.platform_users;
+drop policy if exists "Allow users to create own profile" on public.platform_users;
+drop policy if exists "Allow users to update own profile" on public.platform_users;
+drop policy if exists "Allow super admin to delete platform users" on public.platform_users;
+
 create policy "Allow discovery of platform users"
   on public.platform_users for select
-  using (true);
+  using (auth_user_id = auth.uid() or public.is_super_admin());
 
-create policy "Allow management of platform user profiles"
-  on public.platform_users for all
-  using (true);
+create policy "Allow users to create own profile"
+  on public.platform_users for insert
+  with check (
+    auth.role() = 'authenticated'
+    and (
+      (
+        auth_user_id = auth.uid()
+        and role in ('merchant', 'buyer')
+        and status in ('active', 'pending_review')
+      )
+      or public.is_super_admin()
+    )
+  );
+
+create policy "Allow users to update own profile"
+  on public.platform_users for update
+  using (auth_user_id = auth.uid() or public.is_super_admin())
+  with check (
+    (
+      auth_user_id = auth.uid()
+      and role in ('merchant', 'buyer')
+    )
+    or public.is_super_admin()
+  );
+
+create policy "Allow super admin to delete platform users"
+  on public.platform_users for delete
+  using (public.is_super_admin());
 
 -- 5.8 Trade Activities Policies
+drop policy if exists "Allow public read of trade activities ticker" on public.trade_activities;
+drop policy if exists "Allow authenticated users or admin to record trade activities" on public.trade_activities;
+drop policy if exists "Allow super admin to manage trade activities" on public.trade_activities;
+
 create policy "Allow public read of trade activities ticker"
   on public.trade_activities for select
   using (true);
@@ -623,6 +842,10 @@ create policy "Allow public read of trade activities ticker"
 create policy "Allow authenticated users or admin to record trade activities"
   on public.trade_activities for insert
   with check (auth.role() = 'authenticated' or public.is_super_admin());
+
+create policy "Allow super admin to manage trade activities"
+  on public.trade_activities for delete
+  using (public.is_super_admin());
 
 -- ==============================================================================
 -- 6. REALTIME REPLICATION ENABLEMENT
@@ -694,12 +917,12 @@ insert into public.platform_users (
   'South Africa',
   'ZA',
   'AfriTrade OS Sovereign Trust Authority',
-  'AFRI-ADMIN-2026',
+  null,
   'tier_3_audited',
-  'Root administrative authority with passkey AFRI-ADMIN-2026.',
+  'Root administrative authority governed by server ADMIN_PASSCODE and Supabase super_admin assignment.',
   timezone('utc'::text, now())
 ) on conflict (id) do update
-set security_pin = 'AFRI-ADMIN-2026',
+set security_pin = null,
     role = 'super_admin',
     status = 'active';
 

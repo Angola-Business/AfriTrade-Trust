@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   BusinessListing,
   SourcingRequest,
@@ -8,6 +8,7 @@ import {
   BusinessReview,
   PlatformUserAccount,
   SuspiciousListingReport,
+  TradeActivityItem,
 } from './types';
 import { AISearchBar } from './components/AISearchBar';
 import { BusinessCard } from './components/BusinessCard';
@@ -31,18 +32,23 @@ import {
   initRealtimeBroadcast,
   broadcastRealtimeUpdate,
   RealtimeSyncPayload,
-  isSupabaseConfigured,
   fetchBusinessesFromSupabase,
   fetchRFQsFromSupabase,
   fetchQuotationsFromSupabase,
   fetchPlatformUsersFromSupabase,
+  fetchReportsFromSupabase,
+  fetchReviewsByBusinessFromSupabase,
+  fetchTradeActivitiesFromSupabase,
   upsertBusinessToSupabase,
+  upsertBusinessToSupabaseWithResult,
   upsertRFQToSupabase,
   upsertQuotationToSupabase,
   upsertPlatformUserToSupabase,
   insertReviewToSupabase,
   insertReportToSupabase,
-  syncBusinessesToSupabase,
+  updateReportInSupabase,
+  deleteReportFromSupabase,
+  insertTradeActivityToSupabase,
   deleteBusinessFromSupabase,
   deleteRFQFromSupabase,
   deleteQuotationFromSupabase,
@@ -182,6 +188,15 @@ export default function App() {
     return loadSuspiciousReports();
   });
 
+  const [tradeActivities, setTradeActivities] = useState<TradeActivityItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('afritrade_trade_activities');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
   useEffect(() => {
     savePlatformUsers(platformUsers);
   }, [platformUsers]);
@@ -190,10 +205,124 @@ export default function App() {
     saveSuspiciousReports(suspiciousReports);
   }, [suspiciousReports]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('afritrade_trade_activities', JSON.stringify(tradeActivities));
+    } catch (e) {
+      console.warn('Storage sync error:', e);
+    }
+  }, [tradeActivities]);
+
   // Automatically persist all collections into offline PWA storage
   useEffect(() => {
     saveMarketplaceCache(businesses, sourcingRequests, quotations);
   }, [businesses, sourcingRequests, quotations]);
+
+  const recordTradeActivity = useCallback(
+    (entry: Omit<TradeActivityItem, 'id' | 'timestamp'>) => {
+      const activity: TradeActivityItem = {
+        ...entry,
+        id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString().split('T')[0],
+      };
+      setTradeActivities((prev) => [activity, ...prev].slice(0, 50));
+      insertTradeActivityToSupabase(activity).catch(console.warn);
+      broadcastRealtimeUpdate('ACTIVITY_LOGGED', activity);
+    },
+    []
+  );
+
+  // Hydrate all 8 collections from Supabase PostgreSQL
+  const hydrateFromSupabase = useCallback(async () => {
+    try {
+      const [
+        remoteBiz,
+        remoteRFQs,
+        remoteQuotes,
+        remoteUsers,
+        remoteReports,
+        remoteReviewsByBiz,
+        remoteActivities,
+      ] = await Promise.all([
+        fetchBusinessesFromSupabase(),
+        fetchRFQsFromSupabase(),
+        fetchQuotationsFromSupabase(),
+        fetchPlatformUsersFromSupabase(),
+        fetchReportsFromSupabase(),
+        fetchReviewsByBusinessFromSupabase(),
+        fetchTradeActivitiesFromSupabase(),
+      ]);
+
+      if (remoteBiz.length > 0) {
+        setBusinesses((localBiz) => {
+          const localMap = new Map<string, BusinessListing>();
+          localBiz.forEach((b) => localMap.set(b.id, b));
+          const mergedMap = new Map<string, BusinessListing>();
+          localBiz.forEach((b) => mergedMap.set(b.id, b));
+          remoteBiz.forEach((rb) => {
+            const existing = localMap.get(rb.id);
+            const remoteReviews = remoteReviewsByBiz[rb.id];
+            mergedMap.set(rb.id, {
+              ...rb,
+              securityPin: rb.securityPin || existing?.securityPin || '',
+              reviews:
+                remoteReviews && remoteReviews.length > 0
+                  ? remoteReviews
+                  : existing?.reviews,
+            });
+          });
+          return Array.from(mergedMap.values());
+        });
+      }
+
+      if (remoteRFQs.length > 0) {
+        setSourcingRequests((localRFQs) => {
+          const map = new Map<string, SourcingRequest>();
+          localRFQs.forEach((r) => map.set(r.id, r));
+          remoteRFQs.forEach((r) => map.set(r.id, r));
+          return Array.from(map.values());
+        });
+      }
+
+      if (remoteQuotes.length > 0) {
+        setQuotations((localQuotes) => {
+          const map = new Map<string, SupplierQuotation>();
+          localQuotes.forEach((q) => map.set(q.id, q));
+          remoteQuotes.forEach((q) => map.set(q.id, q));
+          return Array.from(map.values());
+        });
+      }
+
+      if (remoteUsers.length > 0) {
+        setPlatformUsers((localUsers) => {
+          const map = new Map<string, PlatformUserAccount>();
+          localUsers.forEach((u) => map.set(u.id, u));
+          remoteUsers.forEach((u) => map.set(u.id, u));
+          return Array.from(map.values());
+        });
+      }
+
+      if (remoteReports.length > 0) {
+        setSuspiciousReports((localReports) => {
+          const map = new Map<string, SuspiciousListingReport>();
+          localReports.forEach((rep) => map.set(rep.id, rep));
+          remoteReports.forEach((rep) => map.set(rep.id, rep));
+          return Array.from(map.values());
+        });
+      }
+
+      if (remoteActivities.length > 0) {
+        setTradeActivities((localActs) => {
+          const map = new Map<string, TradeActivityItem>();
+          localActs.forEach((a) => map.set(a.id, a));
+          remoteActivities.forEach((a) => map.set(a.id, a));
+          return Array.from(map.values()).slice(0, 50);
+        });
+      }
+    } catch (e) {
+      console.debug('[Supabase Load Error]', e);
+    }
+  }, []);
 
   // Realtime Supabase Broadcast listener & multi-client sync
   const [supabaseRealtimeConnected, setSupabaseRealtimeConnected] = useState<boolean>(false);
@@ -215,6 +344,18 @@ export default function App() {
             setBusinesses((prev) =>
               prev.map((b) => (b.id === payload.data.id ? payload.data : b))
             );
+            setSelectedBusiness((prev) =>
+              prev && prev.id === payload.data.id ? payload.data : prev
+            );
+          } else {
+            hydrateFromSupabase();
+          }
+          break;
+        case 'BUSINESS_DELETED':
+          if (payload.data?.id) {
+            const deletedId = payload.data.id;
+            setBusinesses((prev) => prev.filter((b) => b.id !== deletedId));
+            setSelectedBusiness((prev) => (prev?.id === deletedId ? null : prev));
           }
           break;
         case 'RFQ_POSTED':
@@ -223,6 +364,15 @@ export default function App() {
               if (prev.some((r) => r.id === payload.data.id)) return prev;
               return [payload.data, ...prev];
             });
+          } else {
+            hydrateFromSupabase();
+          }
+          break;
+        case 'RFQ_STATUS_TOGGLED':
+          if (payload.data && payload.data.id) {
+            setSourcingRequests((prev) =>
+              prev.map((r) => (r.id === payload.data.id ? payload.data : r))
+            );
           }
           break;
         case 'QUOTE_SUBMITTED':
@@ -231,11 +381,40 @@ export default function App() {
               if (prev.some((q) => q.id === payload.data.id)) return prev;
               return [payload.data, ...prev];
             });
+          } else {
+            hydrateFromSupabase();
+          }
+          break;
+        case 'USER_STATUS_UPDATED':
+          if (payload.data && payload.data.id) {
+            setPlatformUsers((prev) =>
+              prev.map((u) => (u.id === payload.data.id ? payload.data : u))
+            );
+          }
+          break;
+        case 'REPORT_UPDATED':
+          if (payload.data && payload.data.id) {
+            setSuspiciousReports((prev) => {
+              const exists = prev.some((r) => r.id === payload.data.id);
+              return exists
+                ? prev.map((r) => (r.id === payload.data.id ? payload.data : r))
+                : [payload.data, ...prev];
+            });
+          }
+          break;
+        case 'ACTIVITY_LOGGED':
+          if (payload.data && payload.data.id) {
+            setTradeActivities((prev) => {
+              if (prev.some((a) => a.id === payload.data.id)) return prev;
+              return [payload.data, ...prev].slice(0, 50);
+            });
           }
           break;
         case 'FORCE_SYNC':
           if (payload.data?.reason === 'CREDENTIALS_ROTATED') {
             setCurrentUser(null);
+          } else {
+            hydrateFromSupabase();
           }
           break;
       }
@@ -247,67 +426,12 @@ export default function App() {
     return () => {
       if (cleanup) cleanup();
     };
-  }, []);
+  }, [hydrateFromSupabase]);
 
-  // Hydrate data from Supabase PostgreSQL on startup
+  // Initial hydration from Supabase PostgreSQL on mount
   useEffect(() => {
-    let isMounted = true;
-    async function hydrateFromSupabase() {
-      try {
-        const [remoteBiz, remoteRFQs, remoteQuotes, remoteUsers] = await Promise.all([
-          fetchBusinessesFromSupabase(),
-          fetchRFQsFromSupabase(),
-          fetchQuotationsFromSupabase(),
-          fetchPlatformUsersFromSupabase(),
-        ]);
-
-        if (!isMounted) return;
-
-        if (remoteBiz.length > 0) {
-          setBusinesses((localBiz) => {
-            const map = new Map<string, BusinessListing>();
-            localBiz.forEach((b) => map.set(b.id, b));
-            remoteBiz.forEach((b) => map.set(b.id, b));
-            return Array.from(map.values());
-          });
-        }
-
-        if (remoteRFQs.length > 0) {
-          setSourcingRequests((localRFQs) => {
-            const map = new Map<string, SourcingRequest>();
-            localRFQs.forEach((r) => map.set(r.id, r));
-            remoteRFQs.forEach((r) => map.set(r.id, r));
-            return Array.from(map.values());
-          });
-        }
-
-        if (remoteQuotes.length > 0) {
-          setQuotations((localQuotes) => {
-            const map = new Map<string, SupplierQuotation>();
-            localQuotes.forEach((q) => map.set(q.id, q));
-            remoteQuotes.forEach((q) => map.set(q.id, q));
-            return Array.from(map.values());
-          });
-        }
-
-        if (remoteUsers.length > 0) {
-          setPlatformUsers((localUsers) => {
-            const map = new Map<string, PlatformUserAccount>();
-            localUsers.forEach((u) => map.set(u.id, u));
-            remoteUsers.forEach((u) => map.set(u.id, u));
-            return Array.from(map.values());
-          });
-        }
-      } catch (e) {
-        console.debug('[Supabase Initial Load Error]', e);
-      }
-    }
-
     hydrateFromSupabase();
-    return () => {
-      isMounted = false;
-    };
-  }, []);
+  }, [hydrateFromSupabase]);
 
 
   // Filters State
@@ -636,9 +760,18 @@ export default function App() {
       quotationsReceivedCount: 0,
     };
 
-    setSourcingRequests([fullRFQ, ...sourcingRequests]);
+    setSourcingRequests((prev) => [fullRFQ, ...prev]);
     upsertRFQToSupabase(fullRFQ).catch(console.warn);
     broadcastRealtimeUpdate('RFQ_POSTED', fullRFQ);
+    recordTradeActivity({
+      type: 'sourcing_posted',
+      title: `New B2B Tender: ${fullRFQ.title}`,
+      description: `${fullRFQ.buyerCompany} requested ${fullRFQ.quantityNeeded} (${fullRFQ.preferredIncoterm}) to ${fullRFQ.targetDestination}.`,
+      country: fullRFQ.buyerCountry,
+      countryCode: fullRFQ.buyerCountryCode,
+      valueUSD: fullRFQ.targetBudgetUSD > 0 ? fullRFQ.targetBudgetUSD : undefined,
+      verifiedBadge: 'Open RFQ',
+    });
   };
 
   const handleSubmitQuotation = (newQuote: Partial<SupplierQuotation>) => {
@@ -659,7 +792,7 @@ export default function App() {
       submittedDate: new Date().toISOString().split('T')[0],
     };
 
-    setQuotations([fullQuote, ...quotations]);
+    setQuotations((prev) => [fullQuote, ...prev]);
     upsertQuotationToSupabase(fullQuote).catch(console.warn);
     broadcastRealtimeUpdate('QUOTE_SUBMITTED', fullQuote);
     let updatedRfqTarget: SourcingRequest | null = null;
@@ -674,11 +807,25 @@ export default function App() {
     );
     if (updatedRfqTarget) {
       upsertRFQToSupabase(updatedRfqTarget).catch(console.warn);
+      const targetRfq: SourcingRequest = updatedRfqTarget;
+      recordTradeActivity({
+        type: 'trade_match',
+        title: `Supplier Bid Submitted: ${fullQuote.supplierName}`,
+        description: `Quoted $${fullQuote.unitPriceUSD.toFixed(2)}/unit (${fullQuote.incoterm}) for ${targetRfq.title}.`,
+        country: fullQuote.supplierCountry,
+        countryCode: targetRfq.buyerCountryCode,
+        partnerCountry: targetRfq.buyerCountry,
+        valueUSD: fullQuote.totalPriceUSD,
+        verifiedBadge: fullQuote.afcftaTariffEligible ? 'AfCFTA 0% Eligible' : 'Verified Bid',
+      });
     }
   };
 
-  const handleAddNewBusiness = (newBiz: BusinessListing, targetTab?: string) => {
-    setBusinesses((prev) => [newBiz, ...prev]);
+  const handleAddNewBusiness = async (
+    newBiz: BusinessListing,
+    targetTab?: string
+  ): Promise<{ syncedToCloud: boolean; realtimeBroadcasted: boolean; error?: string }> => {
+    setBusinesses((prev) => [newBiz, ...prev.filter((item) => item.id !== newBiz.id)]);
     setSelectedBusiness(newBiz);
     const sessionData = { role: 'merchant' as const, business: newBiz };
     setCurrentUser(sessionData);
@@ -686,7 +833,7 @@ export default function App() {
     const newMerchantUser: PlatformUserAccount = {
       id: `usr-merch-${newBiz.id}`,
       name: newBiz.verification.registeredEntityName || newBiz.name,
-      email: newBiz.email || 'contact@enterprise.com',
+      email: newBiz.email || 'contact@afritradeos.co.za',
       phone: newBiz.whatsappNumber || newBiz.phone || '+244 923 000 000',
       role: 'merchant',
       status: 'active',
@@ -697,9 +844,13 @@ export default function App() {
       securityPin: newBiz.securityPin,
       verificationTier: newBiz.verification.tier,
       createdAt: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString(),
       notes: `Registered enterprise in ${newBiz.city}, ${newBiz.country}.`,
     };
-    setPlatformUsers((prev) => [newMerchantUser, ...prev]);
+    setPlatformUsers((prev) => [
+      newMerchantUser,
+      ...prev.filter((u) => u.email.toLowerCase() !== newMerchantUser.email.toLowerCase()),
+    ]);
 
     try {
       localStorage.setItem('afritrade_auth_session', JSON.stringify(sessionData));
@@ -710,11 +861,80 @@ export default function App() {
       setActiveTab(targetTab);
     }
 
-    // Persist to Supabase in real-time
-    upsertBusinessToSupabase(newBiz).catch(console.warn);
-    upsertPlatformUserToSupabase(newMerchantUser).catch(console.warn);
+    // Persist to Supabase in real-time and broadcast only after authenticated save succeeds
+    const syncResult = await upsertBusinessToSupabaseWithResult(newBiz);
+    if (!syncResult.ok) {
+      return {
+        syncedToCloud: false,
+        realtimeBroadcasted: false,
+        error: syncResult.error || 'Could not save listing to cloud database.',
+      };
+    }
 
-    broadcastRealtimeUpdate('BUSINESS_ADDED', newBiz);
+    await upsertPlatformUserToSupabase(newMerchantUser).catch((err) => {
+      console.warn('Merchant profile sync warning:', err);
+    });
+
+    await broadcastRealtimeUpdate('BUSINESS_ADDED', newBiz);
+    recordTradeActivity({
+      type: 'verification',
+      title: `${newBiz.name} Listed in Directory`,
+      description: `${newBiz.industry} enterprise in ${newBiz.city}, ${newBiz.country} onboarded (${newBiz.verification.registrarAuthority}).`,
+      country: newBiz.country,
+      countryCode: newBiz.countryCode,
+      verifiedBadge: newBiz.verification.tier === 'tier_3_audited' ? 'Tier 3 Audited' : 'Registry Verified',
+    });
+
+    return {
+      syncedToCloud: true,
+      realtimeBroadcasted: true,
+    };
+  };
+
+  const handleRetryBusinessCloudSync = async (
+    biz: BusinessListing
+  ): Promise<{ syncedToCloud: boolean; realtimeBroadcasted: boolean; error?: string }> => {
+    const syncResult = await upsertBusinessToSupabaseWithResult(biz);
+    if (!syncResult.ok) {
+      return {
+        syncedToCloud: false,
+        realtimeBroadcasted: false,
+        error: syncResult.error || 'Could not save listing to cloud database.',
+      };
+    }
+
+    const merchantUser: PlatformUserAccount = {
+      id: `usr-merch-${biz.id}`,
+      name: biz.verification.registeredEntityName || biz.name,
+      email: biz.email || 'contact@afritradeos.co.za',
+      phone: biz.whatsappNumber || biz.phone || '+244 923 000 000',
+      role: 'merchant',
+      status: 'active',
+      country: biz.country,
+      countryCode: biz.countryCode,
+      organizationName: biz.name,
+      businessId: biz.id,
+      securityPin: biz.securityPin,
+      verificationTier: biz.verification.tier,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString(),
+      notes: `Registered enterprise in ${biz.city}, ${biz.country}.`,
+    };
+    await upsertPlatformUserToSupabase(merchantUser).catch(console.warn);
+    await broadcastRealtimeUpdate('BUSINESS_ADDED', biz);
+    recordTradeActivity({
+      type: 'verification',
+      title: `${biz.name} Listed in Directory`,
+      description: `${biz.industry} enterprise in ${biz.city}, ${biz.country} onboarded (${biz.verification.registrarAuthority}).`,
+      country: biz.country,
+      countryCode: biz.countryCode,
+      verifiedBadge: biz.verification.tier === 'tier_3_audited' ? 'Tier 3 Audited' : 'Registry Verified',
+    });
+
+    return {
+      syncedToCloud: true,
+      realtimeBroadcasted: true,
+    };
   };
 
   const defaultSMEStore = currentUser?.business || businesses[0];
@@ -736,8 +956,33 @@ export default function App() {
       }
     }
 
+    // Keep linked merchant account synchronized with edited business details
+    let syncedUserRecord: PlatformUserAccount | null = null;
+    setPlatformUsers((prev) =>
+      prev.map((u) => {
+        if (u.businessId === updated.id) {
+          syncedUserRecord = {
+            ...u,
+            organizationName: updated.name,
+            name: updated.verification?.registeredEntityName || updated.name,
+            email: updated.email || u.email,
+            phone: updated.whatsappNumber || updated.phone || u.phone,
+            country: updated.country,
+            countryCode: updated.countryCode,
+            securityPin: updated.securityPin || u.securityPin,
+            verificationTier: updated.verification?.tier || u.verificationTier,
+          };
+          return syncedUserRecord;
+        }
+        return u;
+      })
+    );
+
     // Persist to Supabase
     upsertBusinessToSupabase(updated).catch(console.warn);
+    if (syncedUserRecord) {
+      upsertPlatformUserToSupabase(syncedUserRecord).catch(console.warn);
+    }
 
     broadcastRealtimeUpdate('BUSINESS_UPDATED', updated);
   };
@@ -756,7 +1001,10 @@ export default function App() {
 
   // Navigation Helpers to Webpages
   const openBusinessDetailWebpage = (b: BusinessListing) => {
-    setSelectedBusiness(b);
+    const updatedBiz: BusinessListing = { ...b, viewsCount: (b.viewsCount || 0) + 1 };
+    setBusinesses((prev) => prev.map((item) => (item.id === b.id ? updatedBiz : item)));
+    setSelectedBusiness(updatedBiz);
+    upsertBusinessToSupabase(updatedBiz).catch(console.warn);
     setActiveTab('business-detail');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -1338,6 +1586,7 @@ export default function App() {
           >
             <TrustHubView
               currentLang={currentLang}
+              activities={tradeActivities}
               onOpenTradeAdvisor={() => setActiveTab('trade-advisor')}
               onOpenSMEStorefront={() => setActiveTab('sme-hub')}
               onOpenResourceHub={() => setActiveTab('resources')}
@@ -1352,12 +1601,14 @@ export default function App() {
             currentUser={currentUser}
             currentLang={currentLang}
             onSignOut={handleSignOut}
-            onAddBusiness={(newBiz) => handleAddNewBusiness(newBiz)}
+            onAddBusiness={(newBiz) => {
+              void handleAddNewBusiness(newBiz);
+            }}
             onSyncUserRecord={(userRec) => {
               const userAccount: PlatformUserAccount = {
                 id: `usr-${userRec.role}-${Date.now()}`,
                 name: userRec.name,
-                email: userRec.email || `${userRec.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@enterprise.africa`,
+                email: userRec.email || `${userRec.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@afritradeos.co.za`,
                 phone: userRec.phone || '+244 923 000 000',
                 role: userRec.role,
                 status: 'active',
@@ -1401,6 +1652,7 @@ export default function App() {
         {activeTab === 'list-business' && (
           <ListBusinessPage
             onAddBusiness={handleAddNewBusiness}
+            onRetryCloudSync={handleRetryBusinessCloudSync}
             currentLang={currentLang}
             onNavigate={(tab) => {
               setActiveTab(tab);
@@ -1498,6 +1750,7 @@ export default function App() {
               };
               setSuspiciousReports((prev) => [newReport, ...prev]);
               insertReportToSupabase(newReport).catch(console.warn);
+              broadcastRealtimeUpdate('REPORT_UPDATED', newReport);
             }}
           />
         )}
@@ -1540,40 +1793,75 @@ export default function App() {
             reports={suspiciousReports}
             users={platformUsers}
             onUpdateBusinesses={(list) => {
-              const removedIds = businesses.filter((oldItem) => !list.some((n) => n.id === oldItem.id));
-              removedIds.forEach((oldItem) => deleteBusinessFromSupabase(oldItem.id).catch(console.warn));
+              const prevMap = new Map(businesses.map((item) => [item.id, item]));
+              const removed = businesses.filter((oldItem) => !list.some((n) => n.id === oldItem.id));
+              removed.forEach((oldItem) => {
+                deleteBusinessFromSupabase(oldItem.id).catch(console.warn);
+                broadcastRealtimeUpdate('BUSINESS_DELETED', { id: oldItem.id });
+              });
+              list.forEach((item) => {
+                const prev = prevMap.get(item.id);
+                if (!prev || JSON.stringify(prev) !== JSON.stringify(item)) {
+                  upsertBusinessToSupabase(item).catch(console.warn);
+                  broadcastRealtimeUpdate(prev ? 'BUSINESS_UPDATED' : 'BUSINESS_ADDED', item);
+                }
+              });
               setBusinesses(list);
-              syncBusinessesToSupabase(list).catch(console.warn);
-              broadcastRealtimeUpdate('BUSINESS_UPDATED');
+              if (selectedBusiness && !list.some((n) => n.id === selectedBusiness.id)) {
+                setSelectedBusiness(null);
+              }
             }}
             onUpdateSourcingRequests={(rfqList) => {
-              const removedIds = sourcingRequests.filter((oldItem) => !rfqList.some((n) => n.id === oldItem.id));
-              removedIds.forEach((oldItem) => deleteRFQFromSupabase(oldItem.id).catch(console.warn));
+              const prevMap = new Map(sourcingRequests.map((item) => [item.id, item]));
+              const removed = sourcingRequests.filter((oldItem) => !rfqList.some((n) => n.id === oldItem.id));
+              removed.forEach((oldItem) => deleteRFQFromSupabase(oldItem.id).catch(console.warn));
+              rfqList.forEach((rfq) => {
+                const prev = prevMap.get(rfq.id);
+                if (!prev || JSON.stringify(prev) !== JSON.stringify(rfq)) {
+                  upsertRFQToSupabase(rfq).catch(console.warn);
+                  broadcastRealtimeUpdate(prev ? 'RFQ_STATUS_TOGGLED' : 'RFQ_POSTED', rfq);
+                }
+              });
               setSourcingRequests(rfqList);
-              for (const rfq of rfqList) {
-                upsertRFQToSupabase(rfq).catch(console.warn);
-              }
-              broadcastRealtimeUpdate('RFQ_POSTED');
             }}
             onUpdateQuotations={(quoteList) => {
-              const removedIds = quotations.filter((oldItem) => !quoteList.some((n) => n.id === oldItem.id));
-              removedIds.forEach((oldItem) => deleteQuotationFromSupabase(oldItem.id).catch(console.warn));
+              const prevMap = new Map(quotations.map((item) => [item.id, item]));
+              const removed = quotations.filter((oldItem) => !quoteList.some((n) => n.id === oldItem.id));
+              removed.forEach((oldItem) => deleteQuotationFromSupabase(oldItem.id).catch(console.warn));
+              quoteList.forEach((q) => {
+                const prev = prevMap.get(q.id);
+                if (!prev || JSON.stringify(prev) !== JSON.stringify(q)) {
+                  upsertQuotationToSupabase(q).catch(console.warn);
+                  if (!prev) broadcastRealtimeUpdate('QUOTE_SUBMITTED', q);
+                }
+              });
               setQuotations(quoteList);
-              for (const q of quoteList) {
-                upsertQuotationToSupabase(q).catch(console.warn);
-              }
-              broadcastRealtimeUpdate('QUOTE_SUBMITTED');
             }}
             onUpdateReports={(repList) => {
+              const prevMap = new Map(suspiciousReports.map((item) => [item.id, item]));
+              const removed = suspiciousReports.filter((oldItem) => !repList.some((n) => n.id === oldItem.id));
+              removed.forEach((oldItem) => deleteReportFromSupabase(oldItem.id).catch(console.warn));
+              repList.forEach((rep) => {
+                const prev = prevMap.get(rep.id);
+                if (!prev || JSON.stringify(prev) !== JSON.stringify(rep)) {
+                  updateReportInSupabase(rep).catch(console.warn);
+                  broadcastRealtimeUpdate('REPORT_UPDATED', rep);
+                }
+              });
               setSuspiciousReports(repList);
             }}
             onUpdateUsers={(userList) => {
-              const removedIds = platformUsers.filter((oldItem) => !userList.some((n) => n.id === oldItem.id));
-              removedIds.forEach((oldItem) => deletePlatformUserFromSupabase(oldItem.id).catch(console.warn));
+              const prevMap = new Map(platformUsers.map((item) => [item.id, item]));
+              const removed = platformUsers.filter((oldItem) => !userList.some((n) => n.id === oldItem.id));
+              removed.forEach((oldItem) => deletePlatformUserFromSupabase(oldItem.id).catch(console.warn));
+              userList.forEach((u) => {
+                const prev = prevMap.get(u.id);
+                if (!prev || JSON.stringify(prev) !== JSON.stringify(u)) {
+                  upsertPlatformUserToSupabase(u).catch(console.warn);
+                  broadcastRealtimeUpdate('USER_STATUS_UPDATED', u);
+                }
+              });
               setPlatformUsers(userList);
-              for (const u of userList) {
-                upsertPlatformUserToSupabase(u).catch(console.warn);
-              }
             }}
             onBackToDirectory={() => {
               setActiveTab('explore');

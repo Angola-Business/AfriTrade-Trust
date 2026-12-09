@@ -95,7 +95,7 @@ export const SMEStorefrontBuilder: React.FC<SMEStorefrontBuilderProps> = ({
     );
   }
 
-  const storefrontUrl = `https://afritrade.africa/store/${myStore.name.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+  const storefrontUrl = `https://afritradeos.co.za/store/${myStore.name.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
 
 
   // Real-Time Product Update Handler

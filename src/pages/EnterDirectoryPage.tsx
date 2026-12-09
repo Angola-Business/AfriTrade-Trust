@@ -16,6 +16,7 @@ import { ALL_AFRICAN_COUNTRIES, getAfricanCountryByName } from '../utils/african
 import {
   signInWithSupabase,
   signUpWithSupabase,
+  verifyBusinessPin,
 } from '../utils/supabaseClient';
 
 interface EnterDirectoryPageProps {
@@ -219,20 +220,31 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
     }
   };
 
-  const handleSignIn = (e: React.FormEvent) => {
+  const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
 
     if (role === 'merchant') {
       let matched = businesses.find((b) => b.id === selectedBizId);
-      if (matched && matched.securityPin) {
-        const expected = matched.securityPin.trim().toUpperCase();
-        const entered = passcode.trim().toUpperCase();
-        const digitsOnly = expected.replace(/[^0-9]/g, '');
-        if (entered !== expected && entered !== digitsOnly) {
-          setAuthError('Invalid Security PIN for the selected business.');
+      if (matched && !newMerchantName.trim()) {
+        if (!passcode.trim()) {
+          setAuthError('Security PIN is required to access an existing business account.');
           return;
         }
+        setIsSubmittingAuth(true);
+        try {
+          const isValidPin = await verifyBusinessPin(matched.id, passcode, matched.securityPin);
+          if (!isValidPin) {
+            setAuthError('Invalid Security PIN for the selected business.');
+            setIsSubmittingAuth(false);
+            return;
+          }
+        } catch {
+          setAuthError('Unable to verify Security PIN. Please try again.');
+          setIsSubmittingAuth(false);
+          return;
+        }
+        setIsSubmittingAuth(false);
       }
 
       if (!matched && newMerchantName.trim()) {
@@ -518,7 +530,7 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
                 required
                 value={cloudEmail}
                 onChange={(e) => setCloudEmail(e.target.value)}
-                placeholder="user@enterprise.africa"
+                placeholder="user@company.co.za"
                 className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus:ring-1 focus:ring-white outline-none"
               />
             </div>

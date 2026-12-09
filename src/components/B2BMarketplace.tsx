@@ -120,7 +120,7 @@ export const B2BMarketplace: React.FC<B2BMarketplaceProps> = ({
           <div className="space-y-1">
             <h3 className="text-sm font-bold text-white">No Procurement Tenders Found</h3>
             <p className="text-xs text-neutral-400 max-w-md mx-auto leading-relaxed">
-              Platform is clean of mock data. Post your actual business sourcing requirement to receive verified bids from African suppliers.
+              No sourcing requests match this view yet. Post your business procurement requirement to receive verified bids from African suppliers.
             </p>
           </div>
           {onNavigateToPostRFQ && (

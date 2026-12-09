@@ -9,12 +9,13 @@ import {
   ArrowRight,
   FileText,
 } from 'lucide-react';
-import { LanguageCode } from '../types';
+import { LanguageCode, TradeActivityItem } from '../types';
 import { TradeActivityFeed } from './TradeActivityFeed';
 import { TRANSLATIONS } from '../i18n/translations';
 
 interface TrustHubViewProps {
   currentLang: LanguageCode;
+  activities?: TradeActivityItem[];
   onOpenTradeAdvisor: () => void;
   onOpenSMEStorefront: () => void;
   onOpenResourceHub?: () => void;
@@ -35,6 +36,7 @@ const NATIONAL_REGISTRIES = [
 
 export const TrustHubView: React.FC<TrustHubViewProps> = ({
   currentLang,
+  activities,
   onOpenTradeAdvisor,
   onOpenSMEStorefront,
   onOpenResourceHub,
@@ -43,8 +45,8 @@ export const TrustHubView: React.FC<TrustHubViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Real-Time Trade Activity Feed (Required Component) */}
-      <TradeActivityFeed />
+      {/* Real-Time Trade Activity Feed */}
+      <TradeActivityFeed initialActivities={activities} />
 
       {/* Trust Framework Architecture */}
       <div className="bg-neutral-950 rounded-3xl p-6 sm:p-8 space-y-3.5 shadow-2xl">

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ShieldAlert,
@@ -51,6 +51,7 @@ import {
 import { ALL_AFRICAN_COUNTRIES } from '../utils/africanCountries';
 import { generateRandomPin } from '../utils/superAdminStorage';
 import {
+  getSupabase,
   isSupabaseConfigured,
   getSupabaseProjectUrl,
   rotateAllPlatformSessions,
@@ -89,16 +90,43 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   onUpdateUsers,
   onBackToDirectory,
 }) => {
-  // Authentication State
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem('afritrade_admin_auth') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  // Server-backed Authentication State (token kept strictly in React memory)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminStatusMode, setAdminStatusMode] = useState<'loading' | 'unclaimed' | 'env' | 'claimed'>('loading');
   const [passkeyInput, setPasskeyInput] = useState('');
+  const [confirmPasskeyInput, setConfirmPasskeyInput] = useState('');
   const [authError, setAuthError] = useState('');
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [pendingConfirmation, setPendingConfirmation] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
+
+  const isAuthenticated = Boolean(adminToken);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/admin/status')
+      .then((res) => (res.ok ? res.json() : { mode: 'env' }))
+      .then((data) => {
+        if (!active) return;
+        const mode = data?.mode;
+        if (mode === 'unclaimed' || mode === 'env' || mode === 'claimed') {
+          setAdminStatusMode(mode);
+        } else {
+          setAdminStatusMode('env');
+        }
+      })
+      .catch(() => {
+        if (active) setAdminStatusMode('env');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Active Admin Tab
   const [activeTab, setActiveTab] = useState<
@@ -203,28 +231,116 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
     showToast('Downloaded afritrade_production_supabase_schema.sql');
   };
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleClaimAdminPasskey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (passkeyInput.trim() === 'AFRI-ADMIN-2026') {
-      setIsAuthenticated(true);
-      setAuthError('');
-      try {
-        sessionStorage.setItem('afritrade_admin_auth', 'true');
-      } catch (err) {
-        console.warn('SessionStorage err:', err);
+    setAuthError('');
+    const trimmed = passkeyInput.trim();
+    if (trimmed.length < 8) {
+      setAuthError('Governance passcode must be at least 8 characters.');
+      return;
+    }
+    if (trimmed !== confirmPasskeyInput.trim()) {
+      setAuthError('Passcodes do not match.');
+      return;
+    }
+
+    setIsAuthenticating(true);
+    try {
+      const res = await fetch('/api/admin/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passkey: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.token) {
+        setAuthError(data?.error || 'Failed to initialize admin passcode.');
+        return;
       }
-      showToast('Super Admin Master Access Granted');
-    } else {
-      setAuthError('Invalid Admin Passkey. Access Denied.');
+      setAdminToken(data.token);
+      setAdminStatusMode('claimed');
+      setPasskeyInput('');
+      setConfirmPasskeyInput('');
+      showToast('Super Admin governance passcode set and session unlocked');
+    } catch {
+      setAuthError('Network error while initializing admin passcode.');
+    } finally {
+      setIsAuthenticating(false);
     }
   };
 
-  const handleLogout = () => {
-    setIsAuthenticated(false);
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    const trimmed = passkeyInput.trim();
+    if (!trimmed) {
+      setAuthError('Please enter your master governance passcode.');
+      return;
+    }
+
+    setIsAuthenticating(true);
     try {
-      sessionStorage.removeItem('afritrade_admin_auth');
-    } catch (err) {
-      console.warn('SessionStorage err:', err);
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passkey: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.token) {
+        setAuthError(data?.error || 'Invalid Admin Passkey. Access Denied.');
+        return;
+      }
+      setAdminToken(data.token);
+      setPasskeyInput('');
+      showToast('Super Admin Master Access Granted');
+    } catch {
+      setAuthError('Unable to reach authentication server.');
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleCloudSuperAdminLogin = async () => {
+    setAuthError('');
+    setIsAuthenticating(true);
+    try {
+      const client = await getSupabase();
+      const { data: sessionData } = client ? await client.auth.getSession() : { data: { session: null } };
+      const accessToken = sessionData?.session?.access_token;
+      if (!accessToken) {
+        setAuthError('No active Cloud session found. Sign in via Access Portal first or use your passcode.');
+        return;
+      }
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ supabaseAccessToken: accessToken }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.token) {
+        setAuthError(data?.error || 'Current Cloud session lacks super_admin privileges.');
+        return;
+      }
+      setAdminToken(data.token);
+      showToast('Verified via Cloud super_admin identity');
+    } catch {
+      setAuthError('Unable to verify Cloud admin session.');
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    const token = adminToken;
+    setAdminToken(null);
+    if (token) {
+      try {
+        await fetch('/api/admin/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // Token cleared from memory regardless
+      }
     }
     showToast('Admin session locked');
   };
@@ -277,11 +393,17 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   };
 
   const handleDeleteUser = (userId: string) => {
-    if (confirm('Are you sure you want to permanently delete this user account?')) {
-      const updated = users.filter((u) => u.id !== userId);
-      onUpdateUsers(updated);
-      showToast('User account deleted');
-    }
+    setPendingConfirmation({
+      title: 'Delete User Account',
+      message: 'Are you sure you want to permanently delete this user account? This action cannot be undone.',
+      confirmLabel: 'Delete User',
+      danger: true,
+      onConfirm: () => {
+        const updated = users.filter((u) => u.id !== userId);
+        onUpdateUsers(updated);
+        showToast('User account deleted');
+      },
+    });
   };
 
   const handleCreateUser = (e: React.FormEvent) => {
@@ -350,11 +472,17 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   };
 
   const handleDeleteBusiness = (businessId: string) => {
-    if (confirm('Are you sure you want to permanently delete this business listing?')) {
-      const updated = businesses.filter((b) => b.id !== businessId);
-      onUpdateBusinesses(updated);
-      showToast('Business listing removed');
-    }
+    setPendingConfirmation({
+      title: 'Delete Business Listing',
+      message: 'Are you sure you want to permanently remove this verified enterprise listing from the directory?',
+      confirmLabel: 'Delete Listing',
+      danger: true,
+      onConfirm: () => {
+        const updated = businesses.filter((b) => b.id !== businessId);
+        onUpdateBusinesses(updated);
+        showToast('Business listing removed');
+      },
+    });
   };
 
   const handleSaveEditedBusiness = (e: React.FormEvent) => {
@@ -380,20 +508,32 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   };
 
   const handleDeleteRFQ = (rfqId: string) => {
-    if (confirm('Are you sure you want to remove this sourcing tender?')) {
-      const updated = sourcingRequests.filter((r) => r.id !== rfqId);
-      onUpdateSourcingRequests(updated);
-      showToast('Sourcing tender removed');
-    }
+    setPendingConfirmation({
+      title: 'Remove Sourcing Tender',
+      message: 'Are you sure you want to remove this sourcing tender from the marketplace?',
+      confirmLabel: 'Remove Tender',
+      danger: true,
+      onConfirm: () => {
+        const updated = sourcingRequests.filter((r) => r.id !== rfqId);
+        onUpdateSourcingRequests(updated);
+        showToast('Sourcing tender removed');
+      },
+    });
   };
 
   // Quotation Actions
   const handleDeleteQuote = (quoteId: string) => {
-    if (confirm('Are you sure you want to delete this supplier bid?')) {
-      const updated = quotations.filter((q) => q.id !== quoteId);
-      onUpdateQuotations(updated);
-      showToast('Supplier bid removed');
-    }
+    setPendingConfirmation({
+      title: 'Delete Supplier Bid',
+      message: 'Are you sure you want to permanently delete this supplier quotation?',
+      confirmLabel: 'Delete Bid',
+      danger: true,
+      onConfirm: () => {
+        const updated = quotations.filter((q) => q.id !== quoteId);
+        onUpdateQuotations(updated);
+        showToast('Supplier bid removed');
+      },
+    });
   };
 
   // Report Actions
@@ -466,38 +606,45 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   };
 
   const handleResetPlatformData = () => {
-    if (
-      confirm(
-        'WARNING: This will clear all listings, RFQs, bids, and user credentials. Are you sure you want to proceed with full factory reset?'
-      )
-    ) {
-      onUpdateBusinesses([]);
-      onUpdateSourcingRequests([]);
-      onUpdateQuotations([]);
-      onUpdateReports([]);
-      onUpdateUsers([]);
-      showToast('Platform reset to clean baseline state');
-    }
+    setPendingConfirmation({
+      title: 'Confirm Factory Reset',
+      message:
+        'WARNING: This will clear all listings, RFQs, bids, and user credentials from your current workspace. Proceed?',
+      confirmLabel: 'Reset Platform Data',
+      danger: true,
+      onConfirm: () => {
+        onUpdateBusinesses([]);
+        onUpdateSourcingRequests([]);
+        onUpdateQuotations([]);
+        onUpdateReports([]);
+        onUpdateUsers([]);
+        showToast('Platform reset to clean baseline state');
+      },
+    });
   };
 
   const [isRotating, setIsRotating] = useState(false);
 
-  const handleRotatePlatformCredentials = async () => {
-    if (
-      confirm(
-        'Confirm Credential & Session Rotation:\n\nThis will invalidate all cached sessions, rotate client tokens, flush local auth state, and broadcast a fresh sync signal across all active devices. Proceed?'
-      )
-    ) {
-      setIsRotating(true);
-      try {
-        await rotateAllPlatformSessions();
-        showToast('All platform sessions and credentials rotated successfully');
-      } catch (e) {
-        showToast('Session rotation complete');
-      } finally {
-        setIsRotating(false);
-      }
-    }
+  const handleRotatePlatformCredentials = () => {
+    setPendingConfirmation({
+      title: 'Rotate All Platform Sessions',
+      message:
+        'This will invalidate all active admin and client tokens, clear local cached auth state, and broadcast a fresh sync signal across all connected devices. You will need to sign back into the console.',
+      confirmLabel: 'Rotate Sessions',
+      danger: true,
+      onConfirm: async () => {
+        setIsRotating(true);
+        try {
+          await rotateAllPlatformSessions(adminToken || undefined);
+          setAdminToken(null);
+          showToast('All platform sessions rotated successfully');
+        } catch {
+          setAdminToken(null);
+        } finally {
+          setIsRotating(false);
+        }
+      },
+    });
   };
 
   const handleBroadcastRealtimeSync = async () => {
@@ -551,8 +698,10 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
     );
   }, [businesses]);
 
-  // 1. UN-AUTHENTICATED LOCK SCREEN
+  // 1. UN-AUTHENTICATED LOCK SCREEN (Server-verified login or First-Run Claim Setup)
   if (!isAuthenticated) {
+    const isUnclaimed = adminStatusMode === 'unclaimed';
+
     return (
       <motion.div
         initial={{ opacity: 0, scale: 0.98 }}
@@ -579,20 +728,25 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
               Root Governance Console
             </span>
             <h2 className="text-xl font-extrabold text-white tracking-tight pt-1">
-              Super Admin Authentication
+              {isUnclaimed ? 'Initialize Admin Governance' : 'Super Admin Authentication'}
             </h2>
             <p className="text-xs text-neutral-400 leading-relaxed max-w-sm mx-auto">
-              Restricted portal for sovereign administrators to govern user access, credentials,
-              directory verification, and platform telemetry.
+              {isUnclaimed
+                ? 'First-run setup: create your confidential governance passcode (minimum 8 characters) to lock this Super Admin portal.'
+                : 'Restricted portal for sovereign administrators to govern user access, directory verification, and platform controls.'}
             </p>
           </div>
 
-          <form onSubmit={handleLogin} className="space-y-4 text-left">
-            <div>
-              <label className="block text-xs font-mono uppercase text-neutral-400 mb-1.5 font-semibold">
-                Master Governance Passkey
-              </label>
-              <div className="relative">
+          {adminStatusMode === 'loading' ? (
+            <div className="py-6 text-xs text-neutral-400 font-mono">
+              Checking governance status...
+            </div>
+          ) : isUnclaimed ? (
+            <form onSubmit={handleClaimAdminPasskey} className="space-y-4 text-left">
+              <div>
+                <label className="block text-xs font-mono uppercase text-neutral-400 mb-1.5 font-semibold">
+                  Set Governance Passcode (min 8 chars)
+                </label>
                 <input
                   type="password"
                   value={passkeyInput}
@@ -600,33 +754,104 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                     setPasskeyInput(e.target.value);
                     setAuthError('');
                   }}
-                  placeholder="Enter master passkey..."
+                  placeholder="Create strong governance passcode..."
+                  minLength={8}
                   className="w-full bg-neutral-900 text-white font-mono text-sm px-4 py-3 rounded-xl focus:ring-1 focus:ring-white outline-none border border-neutral-800"
                   required
                 />
               </div>
-              {authError && (
-                <p className="text-xs text-rose-400 mt-2 font-mono flex items-center gap-1">
-                  <XCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{authError}</span>
-                </p>
+
+              <div>
+                <label className="block text-xs font-mono uppercase text-neutral-400 mb-1.5 font-semibold">
+                  Confirm Governance Passcode
+                </label>
+                <input
+                  type="password"
+                  value={confirmPasskeyInput}
+                  onChange={(e) => {
+                    setConfirmPasskeyInput(e.target.value);
+                    setAuthError('');
+                  }}
+                  placeholder="Re-enter governance passcode..."
+                  minLength={8}
+                  className="w-full bg-neutral-900 text-white font-mono text-sm px-4 py-3 rounded-xl focus:ring-1 focus:ring-white outline-none border border-neutral-800"
+                  required
+                />
+                {authError && (
+                  <p className="text-xs text-rose-400 mt-2 font-mono flex items-center gap-1">
+                    <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{authError}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="pt-2">
+                <button
+                  type="submit"
+                  disabled={isAuthenticating}
+                  className="w-full py-3 bg-white text-black hover:bg-neutral-200 disabled:opacity-60 font-bold text-xs rounded-xl transition-all cursor-pointer shadow-lg flex items-center justify-center gap-2"
+                >
+                  <Key className="w-4 h-4" />
+                  <span>{isAuthenticating ? 'Securing Console...' : 'Set Passcode & Unlock Console'}</span>
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <form onSubmit={handleLogin} className="space-y-4 text-left">
+                <div>
+                  <label className="block text-xs font-mono uppercase text-neutral-400 mb-1.5 font-semibold">
+                    Master Governance Passkey
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="password"
+                      value={passkeyInput}
+                      onChange={(e) => {
+                        setPasskeyInput(e.target.value);
+                        setAuthError('');
+                      }}
+                      placeholder="Enter server governance passkey..."
+                      className="w-full bg-neutral-900 text-white font-mono text-sm px-4 py-3 rounded-xl focus:ring-1 focus:ring-white outline-none border border-neutral-800"
+                      required
+                    />
+                  </div>
+                  {authError && (
+                    <p className="text-xs text-rose-400 mt-2 font-mono flex items-center gap-1">
+                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{authError}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="pt-2">
+                  <button
+                    type="submit"
+                    disabled={isAuthenticating}
+                    className="w-full py-3 bg-white text-black hover:bg-neutral-200 disabled:opacity-60 font-bold text-xs rounded-xl transition-all cursor-pointer shadow-lg flex items-center justify-center gap-2"
+                  >
+                    <Unlock className="w-4 h-4" />
+                    <span>{isAuthenticating ? 'Verifying...' : 'Authorize & Access Admin Console'}</span>
+                  </button>
+                </div>
+              </form>
+
+              {isSupabaseConfigured() && (
+                <button
+                  type="button"
+                  disabled={isAuthenticating}
+                  onClick={handleCloudSuperAdminLogin}
+                  className="w-full py-2.5 bg-neutral-900 hover:bg-neutral-850 text-neutral-300 hover:text-white border border-neutral-800 font-semibold text-xs rounded-xl transition-colors cursor-pointer"
+                >
+                  Verify via Signed-In Cloud Super Admin Session
+                </button>
               )}
             </div>
-
-            <div className="pt-2">
-              <button
-                type="submit"
-                className="w-full py-3 bg-white text-black hover:bg-neutral-200 font-bold text-xs rounded-xl transition-all cursor-pointer shadow-lg flex items-center justify-center gap-2"
-              >
-                <Unlock className="w-4 h-4" />
-                <span>Authorize & Access Admin Console</span>
-              </button>
-            </div>
-          </form>
+          )}
 
           <div className="pt-2 text-[10px] text-neutral-500 font-mono flex items-center justify-center gap-2">
             <Lock className="w-3 h-3 text-emerald-400" />
-            <span>End-to-End Cryptographic Administrative Isolation</span>
+            <span>Server-Verified In-Memory Administrative Session</span>
           </div>
         </div>
       </motion.div>
@@ -1758,7 +1983,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-white text-sm">{rep.businessName}</span>
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                        {rep.reason.replace('_', ' ')}
+                        {rep.reason.replace(/_/g, ' ')}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
@@ -1879,38 +2104,84 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
             </div>
 
             {/* Live Verification Diagnostic Report Banner if run */}
-            {diagnosticReport && (
-              <div className={`p-4 rounded-xl border text-xs space-y-2 ${
-                diagnosticReport.isAllHealthy
-                  ? 'bg-emerald-950/40 border-emerald-800/40 text-emerald-200'
-                  : 'bg-neutral-950 border-neutral-800 text-neutral-300'
-              }`}>
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span className="font-bold text-white">Live Supabase Diagnostic Results</span>
-                    <span className="text-[10px] font-mono bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full">
-                      ALL 8 TABLES DEPLOYED
-                    </span>
-                  </div>
-                  <span className="text-[10px] font-mono text-neutral-400">
-                    Realtime: {diagnosticReport.realtimeStatus}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[11px]">
-                  {Object.entries(diagnosticReport.tables).map(([tableName, statusInfo]) => (
-                    <div key={tableName} className="p-2 rounded-lg bg-black/60 border border-neutral-800 flex items-center justify-between">
-                      <span className="text-neutral-300 truncate">{tableName}</span>
-                      <span className="text-emerald-400 font-bold flex items-center gap-1">
-                        <Check className="w-3 h-3 text-emerald-400" />
-                        OK
+            {diagnosticReport && (() => {
+              const entries = Object.entries(diagnosticReport.tables);
+              const okCount = entries.filter(([, info]) => info.status === 'OK').length;
+              const totalCount = entries.length;
+              return (
+                <div className={`p-4 rounded-xl border text-xs space-y-2 ${
+                  diagnosticReport.isAllHealthy
+                    ? 'bg-emerald-950/40 border-emerald-800/40 text-emerald-200'
+                    : 'bg-rose-950/30 border-rose-800/40 text-rose-200'
+                }`}>
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      {diagnosticReport.isAllHealthy ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                      )}
+                      <span className="font-bold text-white">Live Cloud Diagnostic Results</span>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full ${
+                        diagnosticReport.isAllHealthy
+                          ? 'bg-emerald-500/20 text-emerald-400'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}>
+                        {totalCount === 0
+                          ? 'NOT CONFIGURED'
+                          : diagnosticReport.isAllHealthy
+                          ? `ALL ${totalCount} TABLES DEPLOYED`
+                          : `${okCount}/${totalCount} TABLES HEALTHY`}
                       </span>
                     </div>
-                  ))}
+                    <span className="text-[10px] font-mono text-neutral-400">
+                      Realtime: {diagnosticReport.realtimeStatus}
+                    </span>
+                  </div>
+
+                  {totalCount === 0 ? (
+                    <p className="text-[11px] font-mono text-neutral-300">
+                      Cloud database credentials are not active in this runtime environment. Configure environment variables or apply the production SQL script below.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[11px]">
+                      {entries.map(([tableName, statusInfo]) => {
+                        const isOk = statusInfo.status === 'OK';
+                        return (
+                          <div
+                            key={tableName}
+                            title={statusInfo.message || statusInfo.status}
+                            className={`p-2 rounded-lg bg-black/60 border flex flex-col gap-1 ${
+                              isOk ? 'border-neutral-800' : 'border-rose-800/60'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-neutral-300 truncate">{tableName}</span>
+                              {isOk ? (
+                                <span className="text-emerald-400 font-bold flex items-center gap-1 shrink-0">
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                  OK
+                                </span>
+                              ) : (
+                                <span className="text-rose-400 font-bold flex items-center gap-1 shrink-0">
+                                  <XCircle className="w-3 h-3 text-rose-400" />
+                                  ERR
+                                </span>
+                              )}
+                            </div>
+                            {!isOk && statusInfo.message && (
+                              <span className="text-[9px] text-rose-300/80 truncate">
+                                {statusInfo.message}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Infrastructure Status Badges */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 text-xs">
@@ -2122,7 +2393,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
               </div>
               <h4 className="text-sm font-bold text-rose-400">Database Purge</h4>
               <p className="text-xs text-rose-300/70 leading-relaxed">
-                Reset directory to zero businesses, clearing all mock entries, RFQs, and user records
+                Reset directory to zero businesses, clearing all listings, RFQs, and user records
                 cleanly.
               </p>
               <button
@@ -2602,6 +2873,63 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   </button>
                 </div>
               </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* MODAL: IN-APP CONFIRMATION DIALOG */}
+      <AnimatePresence>
+        {pendingConfirmation && (
+          <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-neutral-950 rounded-3xl p-6 max-w-md w-full border border-neutral-800 space-y-4 shadow-2xl"
+            >
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    pendingConfirmation.danger
+                      ? 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                      : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+                  }`}
+                >
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-white">{pendingConfirmation.title}</h3>
+                  <p className="text-xs text-neutral-400 leading-relaxed">
+                    {pendingConfirmation.message}
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPendingConfirmation(null)}
+                  className="px-4 py-2 text-neutral-400 hover:text-white rounded-xl transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const action = pendingConfirmation.onConfirm;
+                    setPendingConfirmation(null);
+                    await action();
+                  }}
+                  className={`px-4 py-2 font-bold rounded-xl transition-colors cursor-pointer ${
+                    pendingConfirmation.danger
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                      : 'bg-white hover:bg-neutral-200 text-black'
+                  }`}
+                >
+                  {pendingConfirmation.confirmLabel}
+                </button>
+              </div>
             </motion.div>
           </div>
         )}

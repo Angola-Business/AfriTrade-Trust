@@ -264,7 +264,7 @@ Full Name: [Trader Name]
 National ID / Passport No.: [ID Number]
 Country of Residence: [Origin Country]
 WhatsApp / Mobile Money Phone: [Phone]
-AfriTrade Trust SME Storefront: [afritrade.africa/store/...]
+AfriTrade Trust SME Storefront: [afritradeos.co.za/store/...]
 
 2. CONSIGNMENT DETAILS:
 Destination Country: [Neighboring Country]
