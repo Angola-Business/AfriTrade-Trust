@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, Component, ErrorInfo, ReactNode } from 'react';
 import {
   BusinessListing,
   SourcingRequest,
@@ -33,12 +33,15 @@ import {
   broadcastRealtimeUpdate,
   RealtimeSyncPayload,
   fetchBusinessesFromSupabase,
+  fetchBusinessByIdFromSupabase,
   fetchRFQsFromSupabase,
+  fetchRFQByIdFromSupabase,
   fetchQuotationsFromSupabase,
   fetchPlatformUsersFromSupabase,
   fetchReportsFromSupabase,
   fetchReviewsByBusinessFromSupabase,
   fetchTradeActivitiesFromSupabase,
+  getSupabaseSession,
   upsertBusinessToSupabase,
   upsertBusinessToSupabaseWithResult,
   upsertRFQToSupabase,
@@ -82,11 +85,76 @@ import {
   LayoutGrid,
   MapPin,
   AlertTriangle,
+  Loader2,
 } from 'lucide-react';
 
 import { motion, AnimatePresence } from 'motion/react';
 import { detectBrowserLanguage, saveLanguagePreference } from './utils/languageDetector';
 import { getDefaultReviewsForBusiness } from './utils/trustScore';
+import {
+  RouteContext,
+  getPathForRoute,
+  getPageTitle,
+  parseAppRoute,
+} from './utils/router';
+
+interface RouteErrorBoundaryProps {
+  onResetToDirectory: () => void;
+  children: ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  hasError: boolean;
+}
+
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  constructor(props: RouteErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): RouteErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.warn('[RouteErrorBoundary] Recovered from view error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="max-w-lg mx-auto my-12 p-8 bg-neutral-950 rounded-3xl text-center space-y-4 border border-neutral-900">
+          <Building2 className="w-10 h-10 text-neutral-400 mx-auto" />
+          <h2 className="text-base font-bold text-white">Page View Interrupted</h2>
+          <p className="text-xs text-neutral-400">
+            We could not render this view cleanly after reload. You can retry or return to the verified directory.
+          </p>
+          <div className="flex items-center justify-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false })}
+              className="px-4 py-2.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold cursor-pointer"
+            >
+              Retry View
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false });
+                this.props.onResetToDirectory();
+              }}
+              className="px-5 py-2.5 rounded-xl bg-white hover:bg-neutral-200 text-black text-xs font-bold cursor-pointer"
+            >
+              Return to Directory
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   // Localization & Preferences with Browser Auto-Detection
@@ -143,14 +211,63 @@ export default function App() {
   // Directory Display Mode ('grid' | 'map')
   const [directoryViewMode, setDirectoryViewMode] = useState<'grid' | 'map'>('grid');
 
-  // Webpage Navigation State
-  const [activeTab, setActiveTab] = useState<string>('explore');
+  // Parse initial URL route for direct redirect links & deep-linking
+  const initialRoute = useMemo<RouteContext>(() => {
+    if (typeof window === 'undefined') {
+      return parseAppRoute('/');
+    }
+    return parseAppRoute(window.location.pathname, window.location.search);
+  }, []);
 
-  // Dedicated webpage context state
-  const [selectedBusiness, setSelectedBusiness] = useState<BusinessListing | null>(null);
-  const [activeRFQForQuote, setActiveRFQForQuote] = useState<SourcingRequest | null>(null);
-  const [activeRFQForCompare, setActiveRFQForCompare] = useState<SourcingRequest | null>(null);
-  const [targetBusinessForAction, setTargetBusinessForAction] = useState<BusinessListing | null>(null);
+  // Data Collections with Offline Storage & Synchronization (clean, no mock data)
+  const [businesses, setBusinesses] = useState<BusinessListing[]>(() => {
+    return loadMarketplaceCache().businesses;
+  });
+
+  const [sourcingRequests, setSourcingRequests] = useState<SourcingRequest[]>(() => {
+    return loadMarketplaceCache().sourcingRequests;
+  });
+
+  const [quotations, setQuotations] = useState<SupplierQuotation[]>(() => {
+    return loadMarketplaceCache().quotations;
+  });
+
+  // Webpage Navigation State synchronized with Browser History
+  const [activeTab, setActiveTab] = useState<string>(initialRoute.tab);
+  const [routeBusinessId, setRouteBusinessId] = useState<string | undefined>(initialRoute.businessId);
+  const [routeRfqId, setRouteRfqId] = useState<string | undefined>(initialRoute.rfqId);
+  const [postAuthRoute, setPostAuthRoute] = useState<RouteContext | null>(null);
+  const [isHydratingCloud, setIsHydratingCloud] = useState<boolean>(true);
+  const [isFetchingDeepLink, setIsFetchingDeepLink] = useState<boolean>(false);
+
+  // Dedicated webpage context state (hydrated immediately from cache when deep-linked)
+  const [selectedBusiness, setSelectedBusiness] = useState<BusinessListing | null>(() => {
+    if (initialRoute.tab === 'business-detail' && initialRoute.businessId) {
+      return loadMarketplaceCache().businesses.find((b) => b.id === initialRoute.businessId) || null;
+    }
+    return null;
+  });
+  const [activeRFQForQuote, setActiveRFQForQuote] = useState<SourcingRequest | null>(() => {
+    if (initialRoute.tab === 'submit-quote' && initialRoute.rfqId) {
+      return loadMarketplaceCache().sourcingRequests.find((r) => r.id === initialRoute.rfqId) || null;
+    }
+    return null;
+  });
+  const [activeRFQForCompare, setActiveRFQForCompare] = useState<SourcingRequest | null>(() => {
+    if (initialRoute.tab === 'compare-quotes' && initialRoute.rfqId) {
+      return loadMarketplaceCache().sourcingRequests.find((r) => r.id === initialRoute.rfqId) || null;
+    }
+    return null;
+  });
+  const [targetBusinessForAction, setTargetBusinessForAction] = useState<BusinessListing | null>(() => {
+    if (
+      (initialRoute.tab === 'report-suspicious' || initialRoute.tab === 'claim-business') &&
+      initialRoute.businessId
+    ) {
+      return loadMarketplaceCache().businesses.find((b) => b.id === initialRoute.businessId) || null;
+    }
+    return null;
+  });
 
   // Authenticated user session
   const [currentUser, setCurrentUser] = useState<{
@@ -164,19 +281,6 @@ export default function App() {
     } catch {
       return null;
     }
-  });
-
-  // Data Collections with Offline Storage & Synchronization (clean, no mock data)
-  const [businesses, setBusinesses] = useState<BusinessListing[]>(() => {
-    return loadMarketplaceCache().businesses;
-  });
-
-  const [sourcingRequests, setSourcingRequests] = useState<SourcingRequest[]>(() => {
-    return loadMarketplaceCache().sourcingRequests;
-  });
-
-  const [quotations, setQuotations] = useState<SupplierQuotation[]>(() => {
-    return loadMarketplaceCache().quotations;
   });
 
   // Super Admin Governance State (Users Access & Dispute Reports)
@@ -321,6 +425,8 @@ export default function App() {
       }
     } catch (e) {
       console.debug('[Supabase Load Error]', e);
+    } finally {
+      setIsHydratingCloud(false);
     }
   }, []);
 
@@ -432,6 +538,284 @@ export default function App() {
   useEffect(() => {
     hydrateFromSupabase();
   }, [hydrateFromSupabase]);
+
+  // Unified client-side navigation helper with Browser History API synchronization
+  const navigateToPage = useCallback(
+    (
+      tab: string,
+      options?: {
+        business?: BusinessListing | null;
+        rfq?: SourcingRequest | null;
+        businessId?: string;
+        rfqId?: string;
+        replace?: boolean;
+        skipScroll?: boolean;
+        postAuthTarget?: RouteContext | null;
+      }
+    ) => {
+      const resolvedBizId =
+        options?.business?.id ??
+        options?.businessId ??
+        (tab === 'business-detail'
+          ? selectedBusiness?.id
+          : tab === 'report-suspicious' || tab === 'claim-business'
+          ? targetBusinessForAction?.id || selectedBusiness?.id
+          : undefined);
+
+      const resolvedRfqId =
+        options?.rfq?.id ??
+        options?.rfqId ??
+        (tab === 'compare-quotes'
+          ? activeRFQForCompare?.id
+          : tab === 'submit-quote'
+          ? activeRFQForQuote?.id
+          : undefined);
+
+      if (options?.business) {
+        if (tab === 'business-detail') {
+          setSelectedBusiness(options.business);
+        } else if (tab === 'report-suspicious' || tab === 'claim-business') {
+          setTargetBusinessForAction(options.business);
+        }
+      }
+      if (options?.rfq) {
+        if (tab === 'compare-quotes') {
+          setActiveRFQForCompare(options.rfq);
+        } else if (tab === 'submit-quote') {
+          setActiveRFQForQuote(options.rfq);
+        }
+      }
+
+      if (options?.postAuthTarget !== undefined) {
+        setPostAuthRoute(options.postAuthTarget);
+      } else if (tab !== 'enter-directory') {
+        setPostAuthRoute(null);
+      }
+
+      setActiveTab(tab);
+      setRouteBusinessId(resolvedBizId);
+      setRouteRfqId(resolvedRfqId);
+
+      const nextPath = getPathForRoute(tab, {
+        businessId: resolvedBizId,
+        rfqId: resolvedRfqId,
+      });
+
+      if (typeof window !== 'undefined') {
+        const currentFull = `${window.location.pathname}${window.location.search}`;
+        if (currentFull !== nextPath) {
+          const historyState = {
+            tab,
+            businessId: resolvedBizId,
+            rfqId: resolvedRfqId,
+          };
+          if (options?.replace) {
+            window.history.replaceState(historyState, '', nextPath);
+          } else {
+            window.history.pushState(historyState, '', nextPath);
+          }
+        }
+      }
+
+      if (!options?.skipScroll && typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [selectedBusiness, targetBusinessForAction, activeRFQForCompare, activeRFQForQuote]
+  );
+
+  // Sync initial canonical URL & handle browser Back/Forward buttons (popstate)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const currentFull = `${window.location.pathname}${window.location.search}`;
+    const initialState = {
+      tab: initialRoute.tab,
+      businessId: initialRoute.businessId,
+      rfqId: initialRoute.rfqId,
+    };
+    if (currentFull !== initialRoute.canonicalPath || !window.history.state) {
+      window.history.replaceState(initialState, '', initialRoute.canonicalPath);
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const state = event.state as { tab?: string; businessId?: string; rfqId?: string } | null;
+      const parsed = parseAppRoute(window.location.pathname, window.location.search);
+      const nextTab = state?.tab || parsed.tab;
+      const nextBizId = state?.businessId ?? parsed.businessId;
+      const nextRfqId = state?.rfqId ?? parsed.rfqId;
+
+      setActiveTab(nextTab);
+      setRouteBusinessId(nextBizId);
+      setRouteRfqId(nextRfqId);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [initialRoute]);
+
+  // Restore active Supabase Auth session on reload if local session cache is missing
+  useEffect(() => {
+    let active = true;
+    if (currentUser) return;
+
+    getSupabaseSession().then(({ user, session }) => {
+      if (!active || !session || !user) return;
+      const meta = (user.user_metadata || {}) as Record<string, any>;
+      const userEmail = (user.email || '').toLowerCase();
+      const matchedBiz = businesses.find((b) => b.email?.toLowerCase() === userEmail);
+      const role: 'merchant' | 'buyer' =
+        meta.role === 'merchant' || matchedBiz ? 'merchant' : 'buyer';
+      const restoredSession = {
+        role,
+        business: matchedBiz,
+        name: meta.name || meta.organization || user.email?.split('@')[0],
+      };
+      setCurrentUser(restoredSession);
+      try {
+        localStorage.setItem('afritrade_auth_session', JSON.stringify(restoredSession));
+      } catch {
+        // Ignore storage errors
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser, businesses]);
+
+  // Keep deep-linked entities synchronized across Supabase hydration, point-fetches, and popstate navigation
+  useEffect(() => {
+    let active = true;
+
+    if (routeBusinessId) {
+      const matchedBiz = businesses.find((b) => b.id === routeBusinessId);
+      if (matchedBiz) {
+        if (activeTab === 'business-detail' && selectedBusiness?.id !== matchedBiz.id) {
+          setSelectedBusiness(matchedBiz);
+        }
+        if (
+          (activeTab === 'report-suspicious' || activeTab === 'claim-business') &&
+          targetBusinessForAction?.id !== matchedBiz.id
+        ) {
+          setTargetBusinessForAction(matchedBiz);
+        }
+      } else {
+        setIsFetchingDeepLink(true);
+        fetchBusinessByIdFromSupabase(routeBusinessId)
+          .then((fetchedBiz) => {
+            if (!active || !fetchedBiz) return;
+            setBusinesses((prev) =>
+              prev.some((b) => b.id === fetchedBiz.id) ? prev : [fetchedBiz, ...prev]
+            );
+            if (activeTab === 'business-detail') {
+              setSelectedBusiness(fetchedBiz);
+            }
+            if (activeTab === 'report-suspicious' || activeTab === 'claim-business') {
+              setTargetBusinessForAction(fetchedBiz);
+            }
+          })
+          .finally(() => {
+            if (active) setIsFetchingDeepLink(false);
+          });
+      }
+    }
+
+    if (routeRfqId) {
+      const matchedRfq = sourcingRequests.find((r) => r.id === routeRfqId);
+      if (matchedRfq) {
+        if (activeTab === 'compare-quotes' && activeRFQForCompare?.id !== matchedRfq.id) {
+          setActiveRFQForCompare(matchedRfq);
+        }
+        if (activeTab === 'submit-quote' && activeRFQForQuote?.id !== matchedRfq.id) {
+          setActiveRFQForQuote(matchedRfq);
+        }
+      } else {
+        setIsFetchingDeepLink(true);
+        fetchRFQByIdFromSupabase(routeRfqId)
+          .then((fetchedRfq) => {
+            if (!active || !fetchedRfq) return;
+            setSourcingRequests((prev) =>
+              prev.some((r) => r.id === fetchedRfq.id) ? prev : [fetchedRfq, ...prev]
+            );
+            if (activeTab === 'compare-quotes') {
+              setActiveRFQForCompare(fetchedRfq);
+            }
+            if (activeTab === 'submit-quote') {
+              setActiveRFQForQuote(fetchedRfq);
+            }
+          })
+          .finally(() => {
+            if (active) setIsFetchingDeepLink(false);
+          });
+      }
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [
+    activeTab,
+    routeBusinessId,
+    routeRfqId,
+    businesses,
+    sourcingRequests,
+    selectedBusiness?.id,
+    targetBusinessForAction?.id,
+    activeRFQForCompare?.id,
+    activeRFQForQuote?.id,
+  ]);
+
+  // Keep document title synchronized so browser history dropdowns show descriptive page names
+  useEffect(() => {
+    const contextName =
+      activeTab === 'business-detail'
+        ? selectedBusiness?.name
+        : activeTab === 'report-suspicious' || activeTab === 'claim-business'
+        ? targetBusinessForAction?.name
+        : activeTab === 'compare-quotes'
+        ? activeRFQForCompare?.title
+        : activeTab === 'submit-quote'
+        ? activeRFQForQuote?.title
+        : undefined;
+    document.title = getPageTitle(activeTab, contextName);
+  }, [
+    activeTab,
+    selectedBusiness?.name,
+    targetBusinessForAction?.name,
+    activeRFQForCompare?.title,
+    activeRFQForQuote?.title,
+  ]);
+
+  const currentCanonicalPath = useMemo(
+    () =>
+      getPathForRoute(activeTab, {
+        businessId:
+          routeBusinessId ||
+          (activeTab === 'business-detail'
+            ? selectedBusiness?.id
+            : activeTab === 'report-suspicious' || activeTab === 'claim-business'
+            ? targetBusinessForAction?.id
+            : undefined),
+        rfqId:
+          routeRfqId ||
+          (activeTab === 'compare-quotes'
+            ? activeRFQForCompare?.id
+            : activeTab === 'submit-quote'
+            ? activeRFQForQuote?.id
+            : undefined),
+      }),
+    [
+      activeTab,
+      routeBusinessId,
+      routeRfqId,
+      selectedBusiness?.id,
+      targetBusinessForAction?.id,
+      activeRFQForCompare?.id,
+      activeRFQForQuote?.id,
+    ]
+  );
 
 
   // Filters State
@@ -560,7 +944,7 @@ export default function App() {
   const handleAISearch = async (queryText: string) => {
     setSearchQuery(queryText);
     setIsSearchingAI(true);
-    setActiveTab('explore');
+    navigateToPage('explore', { skipScroll: true });
 
     const businessSummaries = businesses.map((b) => ({
       id: b.id,
@@ -858,7 +1242,7 @@ export default function App() {
       console.warn('Storage sync error:', e);
     }
     if (targetTab) {
-      setActiveTab(targetTab);
+      navigateToPage(targetTab, { business: newBiz });
     }
 
     // Persist to Supabase in real-time and broadcast only after authenticated save succeeds
@@ -1003,39 +1387,28 @@ export default function App() {
   const openBusinessDetailWebpage = (b: BusinessListing) => {
     const updatedBiz: BusinessListing = { ...b, viewsCount: (b.viewsCount || 0) + 1 };
     setBusinesses((prev) => prev.map((item) => (item.id === b.id ? updatedBiz : item)));
-    setSelectedBusiness(updatedBiz);
     upsertBusinessToSupabase(updatedBiz).catch(console.warn);
-    setActiveTab('business-detail');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('business-detail', { business: updatedBiz, businessId: updatedBiz.id });
   };
 
   const openPostRFQWebpage = () => {
-    setActiveTab('post-rfq');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('post-rfq');
   };
 
   const openCompareQuotesWebpage = (rfq: SourcingRequest) => {
-    setActiveRFQForCompare(rfq);
-    setActiveTab('compare-quotes');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('compare-quotes', { rfq, rfqId: rfq.id });
   };
 
   const openSubmitQuoteWebpage = (rfq: SourcingRequest) => {
-    setActiveRFQForQuote(rfq);
-    setActiveTab('submit-quote');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('submit-quote', { rfq, rfqId: rfq.id });
   };
 
   const openReportWebpage = (b: BusinessListing) => {
-    setTargetBusinessForAction(b);
-    setActiveTab('report-suspicious');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('report-suspicious', { business: b, businessId: b.id });
   };
 
   const openClaimWebpage = (b: BusinessListing) => {
-    setTargetBusinessForAction(b);
-    setActiveTab('claim-business');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('claim-business', { business: b, businessId: b.id });
   };
 
   const handleSignOut = () => {
@@ -1045,7 +1418,7 @@ export default function App() {
     } catch (e) {
       console.warn('Storage error:', e);
     }
-    setActiveTab('explore');
+    navigateToPage('explore');
   };
 
   return (
@@ -1086,10 +1459,7 @@ export default function App() {
       {/* Side-Center Minimizable Menu */}
       <SideCenterMenu
         activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
+        onSelectTab={(tab) => navigateToPage(tab)}
         currentUser={currentUser}
         onSignOut={handleSignOut}
         currentLang={currentLang}
@@ -1161,6 +1531,7 @@ export default function App() {
 
       {/* Main Content Area (Webpages) */}
       <main className="max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 relative z-10">
+        <RouteErrorBoundary onResetToDirectory={() => navigateToPage('explore')}>
         {/* WEBPAGE 1: DIRECTORY EXPLORATION */}
         {activeTab === 'explore' && (
           <motion.div
@@ -1261,17 +1632,18 @@ export default function App() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('list-business');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                <a
+                  href={getPathForRoute('list-business')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('list-business');
                   }}
                   className="bg-white hover:bg-neutral-200 text-black font-bold px-3 py-1.5 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 text-xs shadow-md"
                 >
                   <PlusCircle className="w-3.5 h-3.5" />
                   <span>List Business</span>
-                </button>
+                </a>
 
                 <div className="text-neutral-400 font-mono text-[11px] pl-1">
                   {t.showingSuppliers} <strong className="text-white font-bold">{displayedBusinesses.length}</strong> {t.verifiedSuppliersCount}
@@ -1316,17 +1688,18 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center justify-center pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('list-business');
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                  <a
+                    href={getPathForRoute('list-business')}
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                      e.preventDefault();
+                      navigateToPage('list-business');
                     }}
                     className="px-6 py-3 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors shadow-lg flex items-center gap-2 cursor-pointer"
                   >
                     <PlusCircle className="w-4 h-4" />
                     <span>List Your Business</span>
-                  </button>
+                  </a>
                 </div>
               </div>
             ) : displayedBusinesses.length === 0 ? (
@@ -1366,8 +1739,7 @@ export default function App() {
                     onAddReview={handleAddReview}
                     currentUser={currentUser}
                     onRequireAuth={() => {
-                      setActiveTab('enter-directory');
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                      navigateToPage('enter-directory');
                     }}
                   />
                 ))}
@@ -1397,15 +1769,17 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    setActiveTab('explore');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                <a
+                  href={getPathForRoute('explore')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('explore');
                   }}
                   className="bg-neutral-900 hover:bg-neutral-800 text-neutral-200 text-xs px-3.5 py-1.5 rounded-xl transition-colors cursor-pointer"
                 >
                   {t.exploreMoreSuppliers}
-                </button>
+                </a>
               </div>
             </div>
 
@@ -1416,15 +1790,17 @@ export default function App() {
                 <p className="text-xs text-neutral-400 max-w-md mx-auto leading-relaxed">
                   {t.noSavedSuppliersDesc}
                 </p>
-                <button
-                  onClick={() => {
-                    setActiveTab('explore');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                <a
+                  href={getPathForRoute('explore')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('explore');
                   }}
-                  className="bg-white text-black hover:bg-neutral-200 text-xs font-bold px-5 py-2.5 rounded-xl transition-colors cursor-pointer"
+                  className="inline-block bg-white text-black hover:bg-neutral-200 text-xs font-bold px-5 py-2.5 rounded-xl transition-colors cursor-pointer"
                 >
                   {t.browseDirectory}
-                </button>
+                </a>
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1448,8 +1824,7 @@ export default function App() {
                     onAddReview={handleAddReview}
                     currentUser={currentUser}
                     onRequireAuth={() => {
-                      setActiveTab('enter-directory');
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                      navigateToPage('enter-directory');
                     }}
                   />
                 ))}
@@ -1459,7 +1834,7 @@ export default function App() {
         )}
 
         {/* ACCESS GATE FOR UNREGISTERED / UNSIGNED-IN USERS */}
-        {!currentUser && !['explore', 'business-detail', 'enter-directory', 'list-business'].includes(activeTab) && (
+        {!currentUser && !['explore', 'business-detail', 'enter-directory', 'list-business', 'super-admin'].includes(activeTab) && (
           <motion.div
             initial={{ opacity: 0, scale: 0.98 }}
             animate={{ opacity: 1, scale: 1 }}
@@ -1484,39 +1859,47 @@ export default function App() {
               </div>
 
               <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-                <button
-                  onClick={() => {
-                    setActiveTab('enter-directory');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                <a
+                  href={getPathForRoute('enter-directory')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('enter-directory', {
+                      postAuthTarget: parseAppRoute(currentCanonicalPath),
+                    });
                   }}
                   className="w-full sm:w-auto px-6 py-3 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors shadow-lg flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <LogIn className="w-4 h-4" />
                   <span>{t.enterDirectorySignIn}</span>
-                </button>
+                </a>
 
-                <button
-                  onClick={() => {
-                    setActiveTab('list-business');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                <a
+                  href={getPathForRoute('list-business')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('list-business');
                   }}
                   className="w-full sm:w-auto px-6 py-3 rounded-xl bg-neutral-900 text-white hover:bg-neutral-800 font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Building2 className="w-4 h-4" />
                   <span>{t.listBusinessSignUp}</span>
-                </button>
+                </a>
               </div>
 
               <div className="pt-2">
-                <button
-                  onClick={() => {
-                    setActiveTab('explore');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                <a
+                  href={getPathForRoute('explore')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('explore');
                   }}
                   className="text-xs text-neutral-500 hover:text-white underline cursor-pointer"
                 >
                   {t.continueBrowsing}
-                </button>
+                </a>
               </div>
             </div>
           </motion.div>
@@ -1558,10 +1941,7 @@ export default function App() {
               myStore={currentUser?.business || defaultSMEStore}
               onUpdateStore={handleUpdateBusiness}
               onOpenWhatsApp={(b) => openBusinessDetailWebpage(b)}
-              onNavigateToListBusiness={() => {
-                setActiveTab('list-business');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
+              onNavigateToListBusiness={() => navigateToPage('list-business')}
             />
           </motion.div>
         )}
@@ -1587,9 +1967,9 @@ export default function App() {
             <TrustHubView
               currentLang={currentLang}
               activities={tradeActivities}
-              onOpenTradeAdvisor={() => setActiveTab('trade-advisor')}
-              onOpenSMEStorefront={() => setActiveTab('sme-hub')}
-              onOpenResourceHub={() => setActiveTab('resources')}
+              onOpenTradeAdvisor={() => navigateToPage('trade-advisor')}
+              onOpenSMEStorefront={() => navigateToPage('sme-hub')}
+              onOpenResourceHub={() => navigateToPage('resources')}
             />
           </motion.div>
         )}
@@ -1642,8 +2022,16 @@ export default function App() {
               }
             }}
             onNavigate={(tab) => {
-              setActiveTab(tab);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
+              if (postAuthRoute && postAuthRoute.tab !== 'enter-directory') {
+                const target = postAuthRoute;
+                setPostAuthRoute(null);
+                navigateToPage(target.tab, {
+                  businessId: target.businessId,
+                  rfqId: target.rfqId,
+                });
+                return;
+              }
+              navigateToPage(tab);
             }}
           />
         )}
@@ -1654,20 +2042,18 @@ export default function App() {
             onAddBusiness={handleAddNewBusiness}
             onRetryCloudSync={handleRetryBusinessCloudSync}
             currentLang={currentLang}
-            onNavigate={(tab) => {
-              setActiveTab(tab);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
+            onNavigate={(tab) => navigateToPage(tab)}
           />
         )}
 
         {/* WEBPAGE 8: BUSINESS DETAIL WEBPAGE */}
         {activeTab === 'business-detail' && selectedBusiness && (
           <BusinessDetailPage
+            key={selectedBusiness.id}
             business={selectedBusiness}
             currentCurrency={currentCurrency}
             currentLang={currentLang}
-            onBack={() => setActiveTab('explore')}
+            onBack={() => navigateToPage('explore')}
             onOpenReport={openReportWebpage}
             onOpenClaim={openClaimWebpage}
             onTrackInquiry={handleTrackWhatsAppClick}
@@ -1676,18 +2062,52 @@ export default function App() {
             onToggleBookmark={handleToggleBookmark}
             onAddReview={handleAddReview}
             currentUser={currentUser}
-            onRequireAuth={() => {
-              setActiveTab('enter-directory');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
+            onRequireAuth={() =>
+              navigateToPage('enter-directory', {
+                postAuthTarget: parseAppRoute(currentCanonicalPath),
+              })
+            }
           />
+        )}
+
+        {activeTab === 'business-detail' && !selectedBusiness && (
+          <div className="max-w-lg mx-auto my-12 p-8 bg-neutral-950 rounded-3xl text-center space-y-4 border border-neutral-900">
+            {isHydratingCloud || isFetchingDeepLink ? (
+              <>
+                <Loader2 className="w-8 h-8 text-white animate-spin mx-auto" />
+                <h2 className="text-base font-bold text-white">Loading Supplier Profile</h2>
+                <p className="text-xs text-neutral-400">
+                  Synchronizing verified enterprise credentials from the cloud directory...
+                </p>
+              </>
+            ) : (
+              <>
+                <Building2 className="w-10 h-10 text-neutral-500 mx-auto" />
+                <h2 className="text-base font-bold text-white">Supplier Listing Not Found</h2>
+                <p className="text-xs text-neutral-400">
+                  This enterprise profile may not exist or is no longer listed in the directory.
+                </p>
+                <a
+                  href={getPathForRoute('explore')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('explore');
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors"
+                >
+                  <span>Return to Verified Directory</span>
+                </a>
+              </>
+            )}
+          </div>
         )}
 
         {/* WEBPAGE 9: POST TENDER / SOURCING REQUEST WEBPAGE */}
         {currentUser && activeTab === 'post-rfq' && (
           <PostRFQPage
             currentLang={currentLang}
-            onBack={() => setActiveTab('marketplace')}
+            onBack={() => navigateToPage('marketplace')}
             onSubmitRFQ={handlePostNewRFQ}
           />
         )}
@@ -1695,46 +2115,105 @@ export default function App() {
         {/* WEBPAGE 10: COMPARE QUOTATIONS WEBPAGE */}
         {currentUser && activeTab === 'compare-quotes' && activeRFQForCompare && (
           <CompareQuotesPage
+            key={activeRFQForCompare.id}
             rfq={activeRFQForCompare}
             quotations={quotations}
             businesses={businesses}
             currentCurrency={currentCurrency}
             currentLang={currentLang}
-            onBack={() => setActiveTab('marketplace')}
+            onBack={() => navigateToPage('marketplace')}
             onSubmitQuoteRedirect={(rfq) => openSubmitQuoteWebpage(rfq)}
             onDirectWhatsApp={handleDirectWhatsAppText}
           />
         )}
 
+        {currentUser && activeTab === 'compare-quotes' && !activeRFQForCompare && (
+          <div className="max-w-lg mx-auto my-12 p-8 bg-neutral-950 rounded-3xl text-center space-y-4 border border-neutral-900">
+            {isHydratingCloud || isFetchingDeepLink ? (
+              <>
+                <Loader2 className="w-8 h-8 text-white animate-spin mx-auto" />
+                <h2 className="text-base font-bold text-white">Loading Tender Quotations</h2>
+                <p className="text-xs text-neutral-400">Fetching tender details and supplier bids...</p>
+              </>
+            ) : (
+              <>
+                <h2 className="text-base font-bold text-white">Tender Not Selected</h2>
+                <p className="text-xs text-neutral-400">Select a B2B tender from the marketplace to compare quotations.</p>
+                <a
+                  href={getPathForRoute('marketplace')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('marketplace');
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors"
+                >
+                  <span>Go to B2B Marketplace</span>
+                </a>
+              </>
+            )}
+          </div>
+        )}
+
         {/* WEBPAGE 11: SUBMIT QUOTATION WEBPAGE */}
         {currentUser && activeTab === 'submit-quote' && activeRFQForQuote && (
           <SubmitQuotePage
+            key={activeRFQForQuote.id}
             rfq={activeRFQForQuote}
             businesses={businesses}
             currentLang={currentLang}
-            onBack={() => setActiveTab('marketplace')}
+            onBack={() => navigateToPage('marketplace')}
             onSubmitQuotation={handleSubmitQuotation}
           />
+        )}
+
+        {currentUser && activeTab === 'submit-quote' && !activeRFQForQuote && (
+          <div className="max-w-lg mx-auto my-12 p-8 bg-neutral-950 rounded-3xl text-center space-y-4 border border-neutral-900">
+            {isHydratingCloud || isFetchingDeepLink ? (
+              <>
+                <Loader2 className="w-8 h-8 text-white animate-spin mx-auto" />
+                <h2 className="text-base font-bold text-white">Loading Sourcing Request</h2>
+                <p className="text-xs text-neutral-400">Synchronizing tender specifications from the cloud...</p>
+              </>
+            ) : (
+              <>
+                <h2 className="text-base font-bold text-white">Tender Not Selected</h2>
+                <p className="text-xs text-neutral-400">Choose an open tender in the marketplace to submit a supplier quotation.</p>
+                <a
+                  href={getPathForRoute('marketplace')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('marketplace');
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors"
+                >
+                  <span>Go to B2B Marketplace</span>
+                </a>
+              </>
+            )}
+          </div>
         )}
 
         {/* WEBPAGE 12: CROSS-BORDER CORRIDOR ADVISOR WEBPAGE */}
         {currentUser && activeTab === 'trade-advisor' && (
           <CrossBorderAdvisorPage
             currentLang={currentLang}
-            onBack={() => setActiveTab('explore')}
+            onBack={() => navigateToPage('explore')}
           />
         )}
 
         {/* WEBPAGE 13: REPORT SUSPICIOUS LISTING WEBPAGE */}
         {activeTab === 'report-suspicious' && targetBusinessForAction && (
           <ReportSuspiciousPage
+            key={targetBusinessForAction.id}
             business={targetBusinessForAction}
             currentLang={currentLang}
             onBack={() => {
               if (selectedBusiness) {
-                setActiveTab('business-detail');
+                navigateToPage('business-detail', { business: selectedBusiness });
               } else {
-                setActiveTab('explore');
+                navigateToPage('explore');
               }
             }}
             onSubmitReport={(rep) => {
@@ -1758,13 +2237,14 @@ export default function App() {
         {/* WEBPAGE 14: CLAIM BUSINESS WEBPAGE */}
         {activeTab === 'claim-business' && targetBusinessForAction && (
           <ClaimListingPage
+            key={targetBusinessForAction.id}
             business={targetBusinessForAction}
             currentLang={currentLang}
             onBack={() => {
               if (selectedBusiness) {
-                setActiveTab('business-detail');
+                navigateToPage('business-detail', { business: selectedBusiness });
               } else {
-                setActiveTab('explore');
+                navigateToPage('explore');
               }
             }}
             onClaimSubmitted={(id) => {
@@ -1782,6 +2262,37 @@ export default function App() {
               });
             }}
           />
+        )}
+
+        {(activeTab === 'report-suspicious' || activeTab === 'claim-business') && !targetBusinessForAction && (
+          <div className="max-w-lg mx-auto my-12 p-8 bg-neutral-950 rounded-3xl text-center space-y-4 border border-neutral-900">
+            {isHydratingCloud || isFetchingDeepLink ? (
+              <>
+                <Loader2 className="w-8 h-8 text-white animate-spin mx-auto" />
+                <h2 className="text-base font-bold text-white">Loading Enterprise Record</h2>
+                <p className="text-xs text-neutral-400">Fetching registered profile details...</p>
+              </>
+            ) : (
+              <>
+                <Building2 className="w-10 h-10 text-neutral-500 mx-auto" />
+                <h2 className="text-base font-bold text-white">Target Enterprise Not Found</h2>
+                <p className="text-xs text-neutral-400">
+                  Select a business from the verified directory to {activeTab === 'claim-business' ? 'claim ownership' : 'submit a report'}.
+                </p>
+                <a
+                  href={getPathForRoute('explore')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    navigateToPage('explore');
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors"
+                >
+                  <span>Return to Verified Directory</span>
+                </a>
+              </>
+            )}
+          </div>
         )}
 
         {/* WEBPAGE 15: SUPER ADMIN PORTAL (FULL ACCESS & DATA MANAGEMENT) */}
@@ -1863,29 +2374,28 @@ export default function App() {
               });
               setPlatformUsers(userList);
             }}
-            onBackToDirectory={() => {
-              setActiveTab('explore');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
+            onBackToDirectory={() => navigateToPage('explore')}
             currentLang={currentLang}
           />
         )}
+        </RouteErrorBoundary>
       </main>
 
       {/* Footer */}
       <footer className="mt-16 pb-8 text-center text-xs text-neutral-500 font-mono tracking-wide relative z-10 space-y-3">
         <div className="flex items-center justify-center">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('super-admin');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
+          <a
+            href={getPathForRoute('super-admin')}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              navigateToPage('super-admin');
             }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-900 hover:bg-neutral-850 text-neutral-400 hover:text-white transition-all text-[11px] font-semibold cursor-pointer border border-neutral-800 hover:border-neutral-700 shadow-sm group"
           >
             <ShieldAlert className="w-3.5 h-3.5 text-amber-400 group-hover:scale-110 transition-transform" />
             <span>Admin Portal</span>
-          </button>
+          </a>
         </div>
 
         <p>

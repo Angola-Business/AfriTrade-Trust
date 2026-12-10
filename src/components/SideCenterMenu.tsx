@@ -24,6 +24,7 @@ import { LanguageCode, CurrencyCode } from '../types';
 import { CURRENCY_CONFIG } from '../utils/currency';
 import { TRANSLATIONS } from '../i18n/translations';
 import { PWAInstallButton } from './PWAInstallButton';
+import { getPathForRoute } from '../utils/router';
 
 interface SideCenterMenuProps {
   activeTab: string;
@@ -108,18 +109,23 @@ export const SideCenterMenu: React.FC<SideCenterMenuProps> = ({
           <div className="flex items-center justify-between pb-1.5 px-1">
             <AnimatePresence>
               {!isMinimized && (
-                <motion.div
+                <motion.a
+                  href={getPathForRoute('explore')}
                   initial={{ opacity: 0, scale: 0.9 }}
                   animate={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.9 }}
                   transition={{ duration: 0.15 }}
                   className="flex items-center gap-1.5 cursor-pointer"
-                  onClick={() => onSelectTab('explore')}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    onSelectTab('explore');
+                  }}
                 >
                   <span className="text-[11px] font-bold text-white tracking-tight">
                     AfriTrade Trust
                   </span>
-                </motion.div>
+                </motion.a>
               )}
             </AnimatePresence>
 
@@ -138,18 +144,14 @@ export const SideCenterMenu: React.FC<SideCenterMenuProps> = ({
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               const isLocked = item.requiresAuth && !currentUser;
+              const sharedClass = `w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs transition-all cursor-pointer text-left ${
+                isActive
+                  ? 'bg-white text-black font-bold shadow-md'
+                  : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
+              }`;
 
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => handleItemClick(item)}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs transition-all cursor-pointer text-left ${
-                    isActive
-                      ? 'bg-white text-black font-bold shadow-md'
-                      : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
-                  }`}
-                  title={isMinimized ? `${item.label}${isLocked ? ' (Sign in required)' : ''}` : undefined}
-                >
+              const innerContent = (
+                <>
                   <div className="flex items-center gap-2.5 min-w-0">
                     <Icon className="w-4 h-4 shrink-0" />
                     {!isMinimized && (
@@ -175,7 +177,37 @@ export const SideCenterMenu: React.FC<SideCenterMenuProps> = ({
                       )}
                     </div>
                   )}
-                </button>
+                </>
+              );
+
+              if (item.id === 'sign-out') {
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleItemClick(item)}
+                    className={sharedClass}
+                    title={isMinimized ? item.label : undefined}
+                  >
+                    {innerContent}
+                  </button>
+                );
+              }
+
+              return (
+                <a
+                  key={item.id}
+                  href={getPathForRoute(item.id)}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    handleItemClick(item);
+                  }}
+                  className={sharedClass}
+                  title={isMinimized ? `${item.label}${isLocked ? ' (Sign in required)' : ''}` : undefined}
+                >
+                  {innerContent}
+                </a>
               );
             })}
           </nav>
@@ -298,15 +330,18 @@ export const SideCenterMenu: React.FC<SideCenterMenuProps> = ({
               className="absolute left-14 bottom-0 w-60 bg-neutral-950/98 backdrop-blur-2xl rounded-2xl p-2.5 shadow-2xl shadow-black space-y-1"
             >
               <div className="px-2 py-1 flex items-center justify-between text-[11px] font-mono uppercase text-neutral-400 font-bold">
-                <div
+                <a
+                  href={getPathForRoute('explore')}
                   className="flex items-center gap-1.5 cursor-pointer"
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
                     onSelectTab('explore');
                     setMobileExpanded(false);
                   }}
                 >
                   <span className="text-white font-bold">AfriTrade Trust</span>
-                </div>
+                </a>
                 <button
                   onClick={() => setMobileExpanded(false)}
                   className="p-1 rounded text-neutral-400 hover:text-white"
@@ -319,20 +354,13 @@ export const SideCenterMenu: React.FC<SideCenterMenuProps> = ({
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
                 const isLocked = item.requiresAuth && !currentUser;
-
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      handleItemClick(item);
-                      setMobileExpanded(false);
-                    }}
-                    className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs transition-colors text-left ${
-                      isActive
-                        ? 'bg-white text-black font-bold shadow-md'
-                        : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
-                    }`}
-                  >
+                const mobileClass = `w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs transition-colors text-left ${
+                  isActive
+                    ? 'bg-white text-black font-bold shadow-md'
+                    : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
+                }`;
+                const mobileInner = (
+                  <>
                     <div className="flex items-center gap-2.5">
                       <Icon className="w-4 h-4 shrink-0" />
                       <span>{item.label}</span>
@@ -350,7 +378,39 @@ export const SideCenterMenu: React.FC<SideCenterMenuProps> = ({
                       )}
                       {isLocked && <Lock className="w-3 h-3 text-neutral-500 shrink-0" />}
                     </div>
-                  </button>
+                  </>
+                );
+
+                if (item.id === 'sign-out') {
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        handleItemClick(item);
+                        setMobileExpanded(false);
+                      }}
+                      className={mobileClass}
+                    >
+                      {mobileInner}
+                    </button>
+                  );
+                }
+
+                return (
+                  <a
+                    key={item.id}
+                    href={getPathForRoute(item.id)}
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                      e.preventDefault();
+                      handleItemClick(item);
+                      setMobileExpanded(false);
+                    }}
+                    className={mobileClass}
+                  >
+                    {mobileInner}
+                  </a>
                 );
               })}
 

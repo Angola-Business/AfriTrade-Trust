@@ -675,6 +675,24 @@ export async function fetchBusinessesFromSupabase(): Promise<BusinessListing[]> 
   }
 }
 
+export async function fetchBusinessByIdFromSupabase(businessId: string): Promise<BusinessListing | null> {
+  if (!businessId) return null;
+  const client = await getSupabase();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from('businesses')
+      .select(BUSINESS_PUBLIC_COLUMNS)
+      .eq('id', businessId)
+      .maybeSingle();
+    if (error || !data) return null;
+    return rowToBusiness(data);
+  } catch (e) {
+    console.debug('[Supabase] fetchBusinessByIdFromSupabase error:', e);
+    return null;
+  }
+}
+
 export async function fetchRFQsFromSupabase(): Promise<SourcingRequest[]> {
   const client = await getSupabase();
   if (!client) return [];
@@ -688,6 +706,24 @@ export async function fetchRFQsFromSupabase(): Promise<SourcingRequest[]> {
   } catch (e) {
     console.debug('[Supabase] fetchRFQsFromSupabase error:', e);
     return [];
+  }
+}
+
+export async function fetchRFQByIdFromSupabase(rfqId: string): Promise<SourcingRequest | null> {
+  if (!rfqId) return null;
+  const client = await getSupabase();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from('sourcing_requests')
+      .select('*')
+      .eq('id', rfqId)
+      .maybeSingle();
+    if (error || !data) return null;
+    return rowToRFQ(data);
+  } catch (e) {
+    console.debug('[Supabase] fetchRFQByIdFromSupabase error:', e);
+    return null;
   }
 }
 

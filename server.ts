@@ -785,6 +785,11 @@ app.post('/api/ai/maps-grounding', async (req, res) => {
   });
 });
 
+// Return JSON 404 for unknown /api routes rather than falling through to SPA HTML
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
 // Vite middleware or static serving
 if (process.env.NODE_ENV === 'production') {
   app.use(express.static(path.resolve(__dirname, 'dist')));
@@ -811,7 +816,7 @@ if (process.env.NODE_ENV === 'production') {
       if (id === '\0virtual:pwa-register') {
         return `
           export function registerSW(options = {}) {
-            if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+            if (typeof window !== 'undefined' && import.meta.env.PROD && 'serviceWorker' in navigator) {
               window.addEventListener('load', () => {
                 navigator.serviceWorker.register('/sw.js')
                   .then((reg) => {
