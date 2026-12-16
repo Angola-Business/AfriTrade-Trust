@@ -89,7 +89,6 @@ export interface BusinessListing {
   whatsappClicksCount: number;
   rfqsReceivedCount: number;
   isSMEStorefront?: boolean;
-  securityPin?: string;
   reviews?: BusinessReview[];
 }
 
@@ -197,7 +196,6 @@ export interface PlatformUserAccount {
   countryCode?: string;
   organizationName?: string;
   businessId?: string;
-  securityPin?: string;
   verificationTier?: VerificationTier;
   createdAt: string;
   lastLoginAt?: string;

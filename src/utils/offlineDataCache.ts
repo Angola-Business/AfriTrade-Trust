@@ -62,6 +62,12 @@ export function initializeCleanDirectoryStorage(): void {
 // Run immediately on script evaluation
 initializeCleanDirectoryStorage();
 
+function stripLegacyBusinessSecrets(businesses: BusinessListing[]): BusinessListing[] {
+  return (businesses as Array<Record<string, any>>).map(
+    ({ securityPin: _legacyPin, ...rest }) => rest as BusinessListing
+  );
+}
+
 /**
  * Save current marketplace dataset into local persistence cache
  */
@@ -71,7 +77,8 @@ export function saveMarketplaceCache(
   quotes: SupplierQuotation[]
 ): void {
   try {
-    localStorage.setItem(STORAGE_KEYS.BUSINESSES, JSON.stringify(businesses));
+    const cleanBusinesses = stripLegacyBusinessSecrets(businesses);
+    localStorage.setItem(STORAGE_KEYS.BUSINESSES, JSON.stringify(cleanBusinesses));
     localStorage.setItem(STORAGE_KEYS.RFQS, JSON.stringify(rfqs));
     localStorage.setItem(STORAGE_KEYS.QUOTES, JSON.stringify(quotes));
     localStorage.setItem(
@@ -105,7 +112,7 @@ export function loadMarketplaceCache(): {
     const rawMeta = localStorage.getItem(STORAGE_KEYS.CACHE_META);
 
     return {
-      businesses: rawBiz ? JSON.parse(rawBiz) : [],
+      businesses: rawBiz ? stripLegacyBusinessSecrets(JSON.parse(rawBiz)) : [],
       sourcingRequests: rawRfq ? JSON.parse(rawRfq) : [],
       quotations: rawQuotes ? JSON.parse(rawQuotes) : [],
       metadata: rawMeta ? JSON.parse(rawMeta) : null,
@@ -172,7 +179,9 @@ export function importDirectoryJSON(rawJSON: string): {
 } {
   try {
     const parsed = JSON.parse(rawJSON);
-    const businesses = Array.isArray(parsed.businesses) ? parsed.businesses : [];
+    const businesses = Array.isArray(parsed.businesses)
+      ? stripLegacyBusinessSecrets(parsed.businesses)
+      : [];
     const sourcingRequests = Array.isArray(parsed.sourcingRequests) ? parsed.sourcingRequests : [];
     const quotations = Array.isArray(parsed.quotations) ? parsed.quotations : [];
 

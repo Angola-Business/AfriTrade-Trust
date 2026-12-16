@@ -49,21 +49,22 @@ export const SubmitQuotePage: React.FC<SubmitQuotePageProps> = ({
     if (!unitPriceUSD) return;
 
     const supp = businesses.find((b) => b.id === supplierId) || businesses[0];
+    if (!supp) return;
     const unitPrice = parseFloat(unitPriceUSD);
     const parsedQty = parseFloat(rfq.quantityNeeded.replace(/[^0-9.]/g, '')) || 1000;
 
     const newQuote: Partial<SupplierQuotation> = {
       rfqId: rfq.id,
-      supplierId: supp ? supp.id : 'supp_direct',
-      supplierName: supp ? supp.name : 'Verified African Supplier',
-      supplierCountry: supp ? supp.country : rfq.buyerCountry,
+      supplierId: supp.id,
+      supplierName: supp.name,
+      supplierCountry: supp.country,
       unitPriceUSD: unitPrice,
       totalPriceUSD: unitPrice * parsedQty,
       moq,
       leadTimeDays: parseInt(leadTime, 10) || 7,
       incoterm,
       paymentTerms,
-      afcftaTariffEligible: supp ? supp.tradeReadiness.afcftaRegistered : true,
+      afcftaTariffEligible: supp.tradeReadiness.afcftaRegistered,
       notes,
     };
 
@@ -77,6 +78,30 @@ export const SubmitQuotePage: React.FC<SubmitQuotePageProps> = ({
     setIsSubmitted(false);
     setSubmittedData(null);
   };
+
+  if (businesses.length === 0) {
+    return (
+      <div className="max-w-xl mx-auto py-12 px-4 text-center space-y-5 bg-neutral-950 rounded-3xl p-8 border border-neutral-900 shadow-2xl">
+        <div className="w-14 h-14 rounded-2xl bg-white text-black flex items-center justify-center mx-auto">
+          <Building2 className="w-7 h-7" />
+        </div>
+        <div className="space-y-2">
+          <h2 className="text-lg font-bold text-white">Merchant Enterprise Required to Submit Bids</h2>
+          <p className="text-xs text-neutral-400 leading-relaxed">
+            Only signed-in merchants with a listed enterprise can submit quotations on B2B tenders. List your business or sign in with your merchant account to bid on this request.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Back to Marketplace</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-2xl mx-auto space-y-6">

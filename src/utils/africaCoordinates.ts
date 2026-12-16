@@ -72,7 +72,6 @@ export function getCountryCenter(countryCode?: string): CountryCenter {
 }
 
 let cachedMapsApiKey: string | null = null;
-let mapsKeyPromise: Promise<string> | null = null;
 
 export async function resolveGoogleMapsApiKey(): Promise<string> {
   const buildTimeKey = (import.meta as any).env?.VITE_GOOGLE_MAPS_API_KEY;
@@ -81,24 +80,8 @@ export async function resolveGoogleMapsApiKey(): Promise<string> {
     return cachedMapsApiKey;
   }
 
-  if (cachedMapsApiKey !== null) {
-    return cachedMapsApiKey;
-  }
-
-  if (!mapsKeyPromise) {
-    mapsKeyPromise = fetch('/api/maps/config')
-      .then((res) => (res.ok ? res.json() : { apiKey: '' }))
-      .then((data) => {
-        cachedMapsApiKey = data?.apiKey || '';
-        return cachedMapsApiKey || '';
-      })
-      .catch(() => {
-        cachedMapsApiKey = '';
-        return '';
-      });
-  }
-
-  return mapsKeyPromise;
+  cachedMapsApiKey = '';
+  return '';
 }
 
 export function triggerQuotaExceededEvent() {

@@ -5,11 +5,28 @@ const REPORTS_STORAGE_KEY = 'afritrade_reports_v2';
 
 export function generateRandomPin(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const maxByte = 256 - (256 % chars.length);
+  const buf = new Uint8Array(16);
   let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  while (code.length < 6) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && code.length < 6; i++) {
+      if (buf[i] < maxByte) {
+        code += chars.charAt(buf[i] % chars.length);
+      }
+    }
   }
   return `AFR-${code}`;
+}
+
+export function generateEntityId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  const buf = new Uint8Array(12);
+  crypto.getRandomValues(buf);
+  const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}-${Date.now().toString(36)}-${hex}`;
 }
 
 export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAccount[] {
@@ -43,11 +60,17 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
     storedUsers.unshift(defaultSuperAdmin);
   }
 
+  // Strip any legacy plaintext securityPin persisted prior to server-side PIN hashing
+  storedUsers = (storedUsers as Array<Record<string, any>>).map(
+    ({ securityPin: _legacyPin, ...rest }) => rest as PlatformUserAccount
+  );
+
   // Synchronize merchants from listed businesses
   businesses.forEach((biz) => {
-    const existingIndex = storedUsers.findIndex((u) => u.businessId === biz.id || (u.organizationName === biz.name && u.role === 'merchant'));
+    const existingIndex = storedUsers.findIndex(
+      (u) => u.businessId === biz.id || (u.organizationName === biz.name && u.role === 'merchant')
+    );
     if (existingIndex >= 0) {
-      // Keep in sync with business details
       storedUsers[existingIndex] = {
         ...storedUsers[existingIndex],
         organizationName: biz.name,
@@ -55,11 +78,9 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
         countryCode: biz.countryCode,
         phone: biz.whatsappNumber || biz.phone || storedUsers[existingIndex].phone,
         email: biz.email || storedUsers[existingIndex].email,
-        securityPin: biz.securityPin || storedUsers[existingIndex].securityPin || generateRandomPin(),
         verificationTier: biz.verification.tier,
       };
     } else {
-      // Create new merchant user record
       const newMerchantUser: PlatformUserAccount = {
         id: `usr-merch-${biz.id}`,
         name: biz.verification.registeredEntityName || biz.name,
@@ -71,7 +92,6 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
         countryCode: biz.countryCode,
         organizationName: biz.name,
         businessId: biz.id,
-        securityPin: biz.securityPin || generateRandomPin(),
         verificationTier: biz.verification.tier,
         createdAt: new Date().toISOString(),
         notes: `Registered enterprise in ${biz.city}, ${biz.country}. Official Registrar: ${biz.verification.registrarAuthority}.`,
@@ -91,7 +111,10 @@ export function loadPlatformUsers(businesses: BusinessListing[]): PlatformUserAc
 
 export function savePlatformUsers(users: PlatformUserAccount[]): void {
   try {
-    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users));
+    const sanitized = (users as Array<Record<string, any>>).map(
+      ({ securityPin: _pin, ...rest }) => rest
+    );
+    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(sanitized));
   } catch (e) {
     console.warn('Failed to save platform users:', e);
   }

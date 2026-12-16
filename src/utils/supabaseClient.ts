@@ -11,9 +11,31 @@ import {
 
 let cachedClient: SupabaseClient | null = null;
 let realtimeChannel: any = null;
+let realtimeChannelSubscribed = false;
+let pendingBroadcastQueue: Array<{ event: RealtimeSyncEvent; id?: string }> = [];
 let isConfigLoaded = false;
 let configuredUrl = '';
 let configuredAnonKey = '';
+let inMemoryAppSessionToken: string | null = null;
+
+export function setAppSessionToken(token: string | null): void {
+  inMemoryAppSessionToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getAppSessionToken(): string | null {
+  return inMemoryAppSessionToken;
+}
+
+export async function getAuthHeaders(): Promise<Record<string, string>> {
+  const { session } = await getSupabaseSession();
+  if (session?.access_token) {
+    return { Authorization: `Bearer ${session.access_token}` };
+  }
+  if (inMemoryAppSessionToken) {
+    return { Authorization: `Bearer ${inMemoryAppSessionToken}` };
+  }
+  return {};
+}
 
 // Load initial credentials from build-time Vite environment variables if available
 const buildTimeUrl = (import.meta.env.VITE_SUPABASE_URL as string) || '';
@@ -73,13 +95,20 @@ export function isSupabaseConfigured(): boolean {
   return Boolean(configuredUrl && configuredAnonKey);
 }
 
+export async function ensureSupabaseConfigured(): Promise<boolean> {
+  if (cachedClient) return true;
+  const client = await getSupabase();
+  return Boolean(client);
+}
+
 export function getSupabaseProjectUrl(): string {
   return configuredUrl;
 }
 
 /**
- * Realtime Broadcast Synchronization
- * Broadcasts events across all open browsers/devices in real time.
+ * Realtime Notification Synchronization
+ * Sends ONLY lightweight notification signals (event + optional record ID, never PII or full payloads)
+ * and listens to both broadcast signals and PostgreSQL row changes so clients re-fetch authoritative state.
  */
 export type RealtimeSyncEvent =
   | 'BUSINESS_ADDED'
@@ -87,23 +116,82 @@ export type RealtimeSyncEvent =
   | 'BUSINESS_DELETED'
   | 'RFQ_POSTED'
   | 'RFQ_STATUS_TOGGLED'
+  | 'RFQ_DELETED'
   | 'QUOTE_SUBMITTED'
+  | 'QUOTE_DELETED'
   | 'USER_STATUS_UPDATED'
+  | 'USER_DELETED'
   | 'REPORT_UPDATED'
+  | 'REPORT_DELETED'
+  | 'CLAIM_SUBMITTED'
+  | 'REVIEW_ADDED'
   | 'ACTIVITY_LOGGED'
   | 'FORCE_SYNC';
 
 export interface RealtimeSyncPayload {
   event: RealtimeSyncEvent;
-  data?: any;
+  data?: { id?: string };
   timestamp: string;
   senderId?: string;
+  source?: 'broadcast' | 'db';
 }
 
-const CLIENT_INSTANCE_ID = `client_${Math.random().toString(36).substring(2, 9)}`;
+const VALID_REALTIME_EVENTS = new Set<RealtimeSyncEvent>([
+  'BUSINESS_ADDED',
+  'BUSINESS_UPDATED',
+  'BUSINESS_DELETED',
+  'RFQ_POSTED',
+  'RFQ_STATUS_TOGGLED',
+  'RFQ_DELETED',
+  'QUOTE_SUBMITTED',
+  'QUOTE_DELETED',
+  'USER_STATUS_UPDATED',
+  'USER_DELETED',
+  'REPORT_UPDATED',
+  'REPORT_DELETED',
+  'CLAIM_SUBMITTED',
+  'REVIEW_ADDED',
+  'ACTIVITY_LOGGED',
+  'FORCE_SYNC',
+]);
+
+const CLIENT_INSTANCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? `client_${crypto.randomUUID().slice(0, 12)}`
+    : `client_${Math.random().toString(36).substring(2, 11)}`;
+
+function extractSafeRecordId(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const candidate = (raw as { id?: unknown }).id;
+  if (typeof candidate !== 'string') return undefined;
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 && trimmed.length <= 120 ? trimmed : undefined;
+}
+
+async function flushPendingBroadcasts(): Promise<void> {
+  if (!realtimeChannel || !realtimeChannelSubscribed || pendingBroadcastQueue.length === 0) return;
+  const queued = pendingBroadcastQueue.splice(0, pendingBroadcastQueue.length);
+  for (const item of queued) {
+    try {
+      await realtimeChannel.send({
+        type: 'broadcast',
+        event: 'marketplace_update',
+        payload: {
+          event: item.event,
+          data: item.id ? { id: item.id } : undefined,
+          timestamp: new Date().toISOString(),
+          senderId: CLIENT_INSTANCE_ID,
+        },
+      });
+    } catch (err) {
+      console.debug('[Supabase Realtime] Queued broadcast failed:', err);
+    }
+  }
+}
 
 export async function initRealtimeBroadcast(
-  onReceive: (payload: RealtimeSyncPayload) => void
+  onReceive: (payload: RealtimeSyncPayload) => void,
+  onReconnect?: () => void
 ): Promise<() => void> {
   const client = await getSupabase();
   if (!client) {
@@ -113,30 +201,92 @@ export async function initRealtimeBroadcast(
   try {
     if (realtimeChannel) {
       realtimeChannel.unsubscribe();
+      realtimeChannel = null;
+      realtimeChannelSubscribed = false;
     }
 
-    realtimeChannel = client.channel('afritrade_realtime', {
+    let hasSubscribedOnce = false;
+    const channel = client.channel('afritrade_realtime', {
       config: {
         broadcast: { ack: false, self: false },
       },
     });
+    realtimeChannel = channel;
 
-    realtimeChannel
-      .on('broadcast', { event: 'marketplace_update' }, ({ payload }: { payload: RealtimeSyncPayload }) => {
-        if (payload && payload.senderId !== CLIENT_INSTANCE_ID) {
-          console.log('[Supabase Realtime] Received update:', payload.event);
-          onReceive(payload);
-        }
+    const emitDbSignal = (event: RealtimeSyncEvent, id?: string) => {
+      onReceive({
+        event,
+        data: id ? { id } : undefined,
+        timestamp: new Date().toISOString(),
+        source: 'db',
+      });
+    };
+
+    channel
+      .on('broadcast', { event: 'marketplace_update' }, ({ payload }: { payload: any }) => {
+        if (!payload || payload.senderId === CLIENT_INSTANCE_ID) return;
+        if (!VALID_REALTIME_EVENTS.has(payload.event)) return;
+        const safeId = extractSafeRecordId(payload.data);
+        onReceive({
+          event: payload.event,
+          data: safeId ? { id: safeId } : undefined,
+          timestamp: typeof payload.timestamp === 'string' ? payload.timestamp : new Date().toISOString(),
+          senderId: typeof payload.senderId === 'string' ? payload.senderId : undefined,
+          source: 'broadcast',
+        });
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'businesses' }, (change: any) => {
+        const id = extractSafeRecordId(change?.new) || extractSafeRecordId(change?.old);
+        const ev: RealtimeSyncEvent =
+          change?.eventType === 'INSERT'
+            ? 'BUSINESS_ADDED'
+            : change?.eventType === 'DELETE'
+            ? 'BUSINESS_DELETED'
+            : 'BUSINESS_UPDATED';
+        emitDbSignal(ev, id);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sourcing_requests' }, (change: any) => {
+        const id = extractSafeRecordId(change?.new) || extractSafeRecordId(change?.old);
+        const ev: RealtimeSyncEvent =
+          change?.eventType === 'INSERT'
+            ? 'RFQ_POSTED'
+            : change?.eventType === 'DELETE'
+            ? 'RFQ_DELETED'
+            : 'RFQ_STATUS_TOGGLED';
+        emitDbSignal(ev, id);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'business_reviews' }, (change: any) => {
+        const bizId =
+          typeof change?.new?.business_id === 'string'
+            ? change.new.business_id
+            : typeof change?.old?.business_id === 'string'
+            ? change.old.business_id
+            : undefined;
+        emitDbSignal('REVIEW_ADDED', bizId);
+      })
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'trade_activities' }, (change: any) => {
+        emitDbSignal('ACTIVITY_LOGGED', extractSafeRecordId(change?.new));
       })
       .subscribe((status: string) => {
-        console.log('[Supabase Realtime] Broadcast Channel Status:', status);
+        if (realtimeChannel !== channel) return;
+        if (status === 'SUBSCRIBED') {
+          realtimeChannelSubscribed = true;
+          void flushPendingBroadcasts();
+          if (hasSubscribedOnce) {
+            onReconnect?.();
+          }
+          hasSubscribedOnce = true;
+        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          realtimeChannelSubscribed = false;
+        }
       });
 
     return () => {
-      if (realtimeChannel) {
-        realtimeChannel.unsubscribe();
+      if (realtimeChannel === channel) {
         realtimeChannel = null;
+        realtimeChannelSubscribed = false;
       }
+      channel.unsubscribe();
     };
   } catch (err) {
     console.warn('[Supabase Realtime] Subscription error:', err);
@@ -145,27 +295,33 @@ export async function initRealtimeBroadcast(
 }
 
 /**
- * Broadcast an update to all connected users in real time.
+ * Broadcast a lightweight notification signal (event + optional record ID only; zero PII/payloads)
+ * so connected clients re-fetch authoritative state from Supabase / server endpoints.
  */
-export async function broadcastRealtimeUpdate(event: RealtimeSyncEvent, data?: any): Promise<void> {
-  if (!realtimeChannel) {
-    const client = await getSupabase();
-    if (!client) return;
+export async function broadcastRealtimeUpdate(event: RealtimeSyncEvent, data?: { id?: string } | any): Promise<void> {
+  const safeId = extractSafeRecordId(data);
+  if (!realtimeChannel || !realtimeChannelSubscribed) {
+    if (!isSupabaseConfigured()) {
+      await getSupabase();
+      if (!isSupabaseConfigured()) return;
+    }
+    if (pendingBroadcastQueue.length < 20) {
+      pendingBroadcastQueue.push({ event, id: safeId });
+    }
+    return;
   }
 
   try {
-    if (realtimeChannel) {
-      await realtimeChannel.send({
-        type: 'broadcast',
-        event: 'marketplace_update',
-        payload: {
-          event,
-          data,
-          timestamp: new Date().toISOString(),
-          senderId: CLIENT_INSTANCE_ID,
-        },
-      });
-    }
+    await realtimeChannel.send({
+      type: 'broadcast',
+      event: 'marketplace_update',
+      payload: {
+        event,
+        data: safeId ? { id: safeId } : undefined,
+        timestamp: new Date().toISOString(),
+        senderId: CLIENT_INSTANCE_ID,
+      },
+    });
   } catch (err) {
     console.debug('[Supabase Realtime] Broadcast failed:', err);
   }
@@ -174,10 +330,52 @@ export async function broadcastRealtimeUpdate(event: RealtimeSyncEvent, data?: a
 /**
  * Supabase Platform Authentication Helpers
  */
+const PENDING_VERIFY_EMAIL_KEY = 'afritrade_pending_verify_email';
+
+export function getPendingVerificationEmail(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.sessionStorage.getItem(PENDING_VERIFY_EMAIL_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setPendingVerificationEmail(email: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const trimmed = email?.trim() || '';
+    if (trimmed) {
+      window.sessionStorage.setItem(PENDING_VERIFY_EMAIL_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(PENDING_VERIFY_EMAIL_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function isUserEmailVerified(user: User | null | undefined): boolean {
+  if (!user) return false;
+  return Boolean(user.email_confirmed_at || user.confirmed_at);
+}
+
+export function isEmailNotConfirmedError(message?: string | null): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('email not confirmed') ||
+    lower.includes('email_not_confirmed') ||
+    lower.includes('confirm your email') ||
+    lower.includes('not confirmed')
+  );
+}
+
 export async function signUpWithSupabase(
   email: string,
   pass: string,
-  metadata?: { name?: string; role?: 'merchant' | 'buyer'; organization?: string; country?: string }
+  metadata?: { name?: string; role?: 'merchant' | 'buyer'; organization?: string; country?: string },
+  authOptions?: { emailRedirectTo?: string }
 ): Promise<{ user: User | null; session: Session | null; error: string | null }> {
   const client = await getSupabase();
   if (!client) {
@@ -185,10 +383,11 @@ export async function signUpWithSupabase(
   }
 
   const { data, error } = await client.auth.signUp({
-    email,
+    email: email.trim(),
     password: pass,
     options: {
       data: metadata || {},
+      ...(authOptions?.emailRedirectTo ? { emailRedirectTo: authOptions.emailRedirectTo } : {}),
     },
   });
 
@@ -197,6 +396,33 @@ export async function signUpWithSupabase(
     session: data?.session || null,
     error: error ? error.message : null,
   };
+}
+
+export async function resendVerificationEmail(
+  email: string,
+  emailRedirectTo?: string
+): Promise<{ ok: boolean; error: string | null }> {
+  const client = await getSupabase();
+  if (!client) {
+    return { ok: false, error: 'Cloud authentication service is not configured.' };
+  }
+  const trimmed = email.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Please provide an email address.' };
+  }
+  try {
+    const { error } = await client.auth.resend({
+      type: 'signup',
+      email: trimmed,
+      options: emailRedirectTo ? { emailRedirectTo } : undefined,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true, error: null };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Unable to resend verification email right now.' };
+  }
 }
 
 export async function signInWithSupabase(
@@ -209,7 +435,7 @@ export async function signInWithSupabase(
   }
 
   const { data, error } = await client.auth.signInWithPassword({
-    email,
+    email: email.trim(),
     password: pass,
   });
 
@@ -236,7 +462,58 @@ export async function getSupabaseSession(): Promise<{ user: User | null; session
   }
 }
 
+export async function refreshSupabaseUser(): Promise<{
+  user: User | null;
+  session: Session | null;
+  error: string | null;
+}> {
+  const client = await getSupabase();
+  if (!client) {
+    return { user: null, session: null, error: 'Cloud authentication service is not configured.' };
+  }
+  try {
+    const { data: sessionData, error: sessionErr } = await client.auth.getSession();
+    if (sessionErr) {
+      return { user: null, session: null, error: sessionErr.message };
+    }
+    let session = sessionData?.session || null;
+    if (!session) {
+      return { user: null, session: null, error: null };
+    }
+    const { data: userData, error: userErr } = await client.auth.getUser();
+    if (userErr) {
+      return { user: session.user || null, session, error: userErr.message };
+    }
+    let user = userData?.user || session.user || null;
+    if (user && !isUserEmailVerified(user)) {
+      const { data: refreshed } = await client.auth.refreshSession();
+      if (refreshed?.session) {
+        session = refreshed.session;
+        user = refreshed.user || refreshed.session.user || user;
+      }
+    }
+    return { user, session, error: null };
+  } catch (err: any) {
+    return { user: null, session: null, error: err?.message || 'Unable to verify account status right now.' };
+  }
+}
+
+export async function subscribeToSupabaseAuth(
+  callback: (event: string, session: Session | null) => void
+): Promise<() => void> {
+  const client = await getSupabase();
+  if (!client) return () => {};
+  const { data } = client.auth.onAuthStateChange((event, session) => {
+    callback(event, session);
+  });
+  return () => {
+    data?.subscription?.unsubscribe();
+  };
+}
+
 export async function signOutSupabase(): Promise<void> {
+  setAppSessionToken(null);
+  setPendingVerificationEmail(null);
   const client = await getSupabase();
   if (client) {
     try {
@@ -251,6 +528,7 @@ export async function signOutSupabase(): Promise<void> {
  * Rotate all stored authentication tokens & cached credentials.
  */
 export async function rotateAllPlatformSessions(adminToken?: string): Promise<void> {
+  setAppSessionToken(null);
   // Sign out from Supabase
   await signOutSupabase();
 
@@ -276,8 +554,8 @@ export async function rotateAllPlatformSessions(adminToken?: string): Promise<vo
     console.warn('Error clearing local sessions during rotation:', e);
   }
 
-  // Notify connected peers of session rotation
-  await broadcastRealtimeUpdate('FORCE_SYNC', { reason: 'CREDENTIALS_ROTATED' });
+  // Notify connected peers to re-sync from authoritative server state
+  await broadcastRealtimeUpdate('FORCE_SYNC');
 }
 
 export interface SupabaseVerificationReport {
@@ -286,12 +564,116 @@ export interface SupabaseVerificationReport {
   tables: Record<string, { status: 'OK' | 'ERROR'; message?: string; count?: number }>;
   realtimeStatus: string;
   isAllHealthy: boolean;
+  serviceRoleConfigured?: boolean;
+  sessionSecretConfigured?: boolean;
+  resendConfigured?: boolean;
+  pinColumnProtected?: boolean | null;
+  hardenedSchemaApplied?: boolean;
+  usedAdminDiagnostics?: boolean;
+}
+
+export interface AdminSnapshotClaim {
+  id: string;
+  businessId: string;
+  businessName: string;
+  claimantUserId?: string | null;
+  claimantName: string;
+  claimantRole: string;
+  officialEmail: string;
+  proofType: string;
+  otpVerified: boolean;
+  status: 'pending_otp' | 'pending_review' | 'approved' | 'rejected';
+  adminNotes?: string;
+  reviewedAt?: string;
+  createdAt: string;
+}
+
+export interface AdminSnapshotData {
+  configured: boolean;
+  serviceRoleConfigured: boolean;
+  persistedToCloud: boolean;
+  pinColumnProtected?: boolean | null;
+  hardenedSchemaApplied?: boolean;
+  businesses: BusinessListing[] | null;
+  sourcingRequests: SourcingRequest[] | null;
+  quotations: SupplierQuotation[] | null;
+  users: PlatformUserAccount[] | null;
+  reports: SuspiciousListingReport[] | null;
+  claims: AdminSnapshotClaim[];
+  activities: TradeActivityItem[] | null;
+  errors?: Record<string, string>;
+  syncedAt: string;
 }
 
 /**
- * Diagnostic runner that checks all 8 Supabase tables and Realtime status live.
+ * Fetches the authoritative full platform snapshot via the authenticated Super Admin
+ * server endpoint (uses SUPABASE_SERVICE_ROLE_KEY, strips security_pin and otp_hash).
  */
-export async function verifySupabaseDeployment(): Promise<SupabaseVerificationReport> {
+export async function fetchAdminSnapshot(adminToken: string): Promise<AdminSnapshotData | null> {
+  if (!adminToken) return null;
+  try {
+    const res = await fetch('/api/admin/snapshot', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+
+    const reviewsByBiz: Record<string, BusinessReview[]> = {};
+    if (Array.isArray(data?.reviews)) {
+      for (const row of data.reviews) {
+        if (!row?.business_id) continue;
+        if (!reviewsByBiz[row.business_id]) reviewsByBiz[row.business_id] = [];
+        reviewsByBiz[row.business_id].push({
+          id: row.id,
+          authorName: row.author_name,
+          authorCompany: row.author_company || undefined,
+          authorRole: row.author_role === 'seller' ? 'seller' : 'buyer',
+          rating: Number(row.rating || 5),
+          comment: row.comment || '',
+          createdAt: row.created_at || new Date().toISOString(),
+          verifiedTransaction: Boolean(row.verified_transaction),
+        });
+      }
+    }
+
+    const mappedBusinesses = Array.isArray(data?.businesses)
+      ? data.businesses.map((row: any) => {
+          const biz = rowToBusiness(row);
+          if (reviewsByBiz[biz.id]) {
+            biz.reviews = reviewsByBiz[biz.id];
+          }
+          return biz;
+        })
+      : null;
+
+    return {
+      configured: Boolean(data?.configured),
+      serviceRoleConfigured: Boolean(data?.serviceRoleConfigured),
+      persistedToCloud: Boolean(data?.persistedToCloud),
+      pinColumnProtected: data?.pinColumnProtected ?? null,
+      hardenedSchemaApplied: Boolean(data?.hardenedSchemaApplied),
+      businesses: mappedBusinesses,
+      sourcingRequests: Array.isArray(data?.sourcingRequests) ? data.sourcingRequests.map(rowToRFQ) : null,
+      quotations: Array.isArray(data?.quotations) ? data.quotations.map(rowToQuotation) : null,
+      users: Array.isArray(data?.users) ? data.users.map(rowToPlatformUser) : null,
+      reports: Array.isArray(data?.reports) ? data.reports.map(rowToReport) : null,
+      claims: Array.isArray(data?.claims) ? data.claims : [],
+      activities: Array.isArray(data?.activities) ? data.activities.map(rowToTradeActivity) : null,
+      errors: data?.errors || {},
+      syncedAt: data?.syncedAt || new Date().toISOString(),
+    };
+  } catch (e) {
+    console.warn('[Admin] fetchAdminSnapshot error:', e);
+    return null;
+  }
+}
+
+/**
+ * Diagnostic runner that checks Supabase tables and Realtime status live.
+ * When an admin token is provided, uses the server-side /api/admin/diagnostics endpoint
+ * so RLS-protected tables and schema hardening are verified accurately.
+ */
+export async function verifySupabaseDeployment(adminToken?: string): Promise<SupabaseVerificationReport> {
   const client = await getSupabase();
   const report: SupabaseVerificationReport = {
     timestamp: new Date().toISOString(),
@@ -301,34 +683,46 @@ export async function verifySupabaseDeployment(): Promise<SupabaseVerificationRe
     isAllHealthy: false,
   };
 
+  if (adminToken) {
+    try {
+      const diagRes = await fetch('/api/admin/diagnostics', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (diagRes.ok) {
+        const diag = await diagRes.json();
+        report.usedAdminDiagnostics = true;
+        report.serviceRoleConfigured = Boolean(diag.serviceRoleConfigured);
+        report.sessionSecretConfigured = Boolean(diag.sessionSecretConfigured);
+        report.resendConfigured = Boolean(diag.resendConfigured);
+        report.pinColumnProtected = diag.pinColumnProtected ?? null;
+        report.hardenedSchemaApplied = Boolean(diag.hardenedSchemaApplied);
+        if (diag.tables && typeof diag.tables === 'object') {
+          report.tables = diag.tables;
+        }
+      }
+    } catch (e) {
+      console.debug('[Admin] Diagnostics fetch failed:', e);
+    }
+  }
+
   if (!client) {
     report.realtimeStatus = 'NOT_CONFIGURED';
     return report;
   }
 
-  const tableList = [
-    'businesses',
-    'products',
-    'sourcing_requests',
-    'quotations',
-    'business_reviews',
-    'suspicious_reports',
-    'platform_users',
-    'trade_activities',
-  ];
-
-  let healthyCount = 0;
-  for (const table of tableList) {
-    try {
-      const { data, error } = await client.from(table).select('id').limit(1);
-      if (error) {
-        report.tables[table] = { status: 'ERROR', message: error.message };
-      } else {
-        report.tables[table] = { status: 'OK', count: data ? data.length : 0 };
-        healthyCount++;
+  if (Object.keys(report.tables).length === 0) {
+    const publicTables = ['businesses', 'products', 'sourcing_requests', 'business_reviews', 'trade_activities'];
+    for (const table of publicTables) {
+      try {
+        const { data, error } = await client.from(table).select('id').limit(1);
+        if (error) {
+          report.tables[table] = { status: 'ERROR', message: error.message };
+        } else {
+          report.tables[table] = { status: 'OK', count: data ? data.length : 0 };
+        }
+      } catch (e: any) {
+        report.tables[table] = { status: 'ERROR', message: e.message || 'Query failed' };
       }
-    } catch (e: any) {
-      report.tables[table] = { status: 'ERROR', message: e.message || 'Query failed' };
     }
   }
 
@@ -336,18 +730,33 @@ export async function verifySupabaseDeployment(): Promise<SupabaseVerificationRe
   try {
     const testChannel = client.channel(`verify_run_${Date.now()}`);
     report.realtimeStatus = await new Promise<string>((resolve) => {
-      const timer = setTimeout(() => resolve('TIMEOUT'), 4000);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          testChannel.unsubscribe();
+          resolve('TIMED_OUT');
+        }
+      }, 4500);
       testChannel.subscribe((status: string) => {
-        clearTimeout(timer);
-        testChannel.unsubscribe();
-        resolve(status);
+        if (!settled && (status === 'SUBSCRIBED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT')) {
+          settled = true;
+          clearTimeout(timer);
+          testChannel.unsubscribe();
+          resolve(status);
+        }
       });
     });
-  } catch (e) {
+  } catch {
     report.realtimeStatus = 'ERROR';
   }
 
-  report.isAllHealthy = healthyCount === tableList.length && (report.realtimeStatus === 'SUBSCRIBED' || report.realtimeStatus === 'TIMED_OUT');
+  const entries = Object.values(report.tables);
+  const allTablesOk = entries.length > 0 && entries.every((t) => t.status === 'OK');
+  const securityOk = report.usedAdminDiagnostics
+    ? Boolean(report.serviceRoleConfigured && report.hardenedSchemaApplied)
+    : true;
+  report.isAllHealthy = allTablesOk && securityOk && report.realtimeStatus === 'SUBSCRIBED';
   return report;
 }
 
@@ -383,25 +792,25 @@ export function rowToBusiness(row: any): BusinessListing {
     website: row.website,
     yearEstablished: row.year_established || 2022,
     employeeCount: row.employee_count || '25-50 employees',
-    verification:
-      row.verification_details && Object.keys(row.verification_details).length > 0
+    verification: {
+      ...(row.verification_details && typeof row.verification_details === 'object'
         ? row.verification_details
-        : {
-            tier: row.verification_tier || 'tier_2_registered',
-            registeredEntityName: row.registered_entity_name || row.name,
-            registrationNumber: row.registration_number || `REG-${row.id.slice(-6)}`,
-            registrarAuthority: row.registrar_authority || 'National Commercial Registry',
-            registrationYear: row.registration_year || row.year_established || 2022,
-            phoneVerified: Boolean(row.phone_verified),
-            emailVerified: Boolean(row.email_verified),
-            physicalSiteAudited: Boolean(row.physical_site_audited),
-            auditDate: row.audit_date || '',
-            auditorName: row.auditor_name,
-            independentCertifications: row.independent_certifications || [],
-            selfClaimedCertifications: row.self_claimed_certifications || [],
-            verificationBadgeUrl: row.verification_badge_url,
-            suspiciousReportsCount: row.suspicious_reports_count || 0,
-          },
+        : {}),
+      tier: row.verification_tier || 'unverified',
+      registeredEntityName: row.registered_entity_name || row.name,
+      registrationNumber: row.registration_number || `REG-${row.id.slice(-6)}`,
+      registrarAuthority: row.registrar_authority || 'National Commercial Registry',
+      registrationYear: row.registration_year || row.year_established || 2022,
+      phoneVerified: Boolean(row.phone_verified),
+      emailVerified: Boolean(row.email_verified),
+      physicalSiteAudited: Boolean(row.physical_site_audited),
+      auditDate: row.audit_date || '',
+      auditorName: row.auditor_name,
+      independentCertifications: row.independent_certifications || [],
+      selfClaimedCertifications: row.self_claimed_certifications || [],
+      verificationBadgeUrl: row.verification_badge_url,
+      suspiciousReportsCount: row.suspicious_reports_count || 0,
+    },
     tradeReadiness:
       row.trade_readiness && Object.keys(row.trade_readiness).length > 0
         ? row.trade_readiness
@@ -421,7 +830,7 @@ export function rowToBusiness(row: any): BusinessListing {
             mainCorridors: row.main_corridors || [],
           },
     products: Array.isArray(row.products) ? row.products : [],
-    about: row.about || `${row.name} is a verified enterprise operating in ${row.country}.`,
+    about: row.about || `${row.name} is a listed enterprise operating in ${row.country}.`,
     aboutPt: row.about_pt,
     aboutFr: row.about_fr,
     aboutSw: row.about_sw,
@@ -432,10 +841,9 @@ export function rowToBusiness(row: any): BusinessListing {
     logoImage:
       row.logo_image ||
       'https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=200&q=80',
-    rating: row.rating ? Number(row.rating) : 5.0,
+    rating: row.rating !== null && row.rating !== undefined ? Number(row.rating) : 0,
     reviewCount: row.review_count || 0,
     claimedByOwner: Boolean(row.claimed_by_owner),
-    securityPin: row.security_pin || '',
     isSMEStorefront: Boolean(row.is_sme_storefront),
     viewsCount: row.views_count || 0,
     whatsappClicksCount: row.whatsapp_clicks_count || 0,
@@ -505,8 +913,7 @@ export function rowToPlatformUser(row: any): PlatformUserAccount {
     countryCode: row.country_code,
     organizationName: row.organization_name,
     businessId: row.business_id,
-    securityPin: row.security_pin,
-    verificationTier: row.verification_tier || 'tier_2_registered',
+    verificationTier: row.verification_tier || 'unverified',
     createdAt: row.created_at || new Date().toISOString(),
     lastLoginAt: row.last_login_at,
     notes: row.notes,
@@ -612,6 +1019,25 @@ const BUSINESS_PUBLIC_COLUMNS = [
   'created_at',
 ].join(',');
 
+const PLATFORM_USER_PUBLIC_COLUMNS = [
+  'id',
+  'auth_user_id',
+  'name',
+  'email',
+  'phone',
+  'role',
+  'status',
+  'country',
+  'country_code',
+  'organization_name',
+  'business_id',
+  'verification_tier',
+  'notes',
+  'created_at',
+  'updated_at',
+  'last_login_at',
+].join(',');
+
 async function getCurrentAuthUserId(client: SupabaseClient): Promise<string | null> {
   try {
     const { data } = await client.auth.getUser();
@@ -622,57 +1048,89 @@ async function getCurrentAuthUserId(client: SupabaseClient): Promise<string | nu
 }
 
 /**
- * Verifies a merchant's Security PIN via Supabase RPC when available,
- * falling back to local PIN validation only for non-synced/offline seed rows.
+ * Registers a hashed Security PIN on the server for a newly onboarded business.
+ */
+export async function registerBusinessPin(
+  businessId: string,
+  pin: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const headers = await getAuthHeaders();
+    const res = await fetch('/api/merchant/register-pin', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({ businessId, pin }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.error || 'Could not register Security PIN.' };
+    }
+    if (typeof data?.token === 'string') {
+      setAppSessionToken(data.token);
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error registering Security PIN.' };
+  }
+}
+
+/**
+ * Verifies a merchant's Security PIN strictly server-side against its salted hash.
+ * Case-sensitive, constant-time, and rate/attempt limited on the server.
  */
 export async function verifyBusinessPin(
   businessId: string,
-  enteredPin: string,
-  localSecurityPin?: string
-): Promise<boolean> {
-  const cleanEntered = enteredPin.trim().toUpperCase();
-  if (!cleanEntered) return false;
+  enteredPin: string
+): Promise<{ valid: boolean; error?: string }> {
+  const cleanEntered = enteredPin.trim();
+  if (!businessId || !cleanEntered) {
+    return { valid: false, error: 'Security PIN is required.' };
+  }
 
-  const client = await getSupabase();
-  if (client) {
-    try {
-      const { data, error } = await client.rpc('verify_business_pin', {
-        p_business_id: businessId,
-        p_pin: enteredPin.trim(),
-      });
-      if (!error && typeof data === 'boolean') {
-        if (data) return true;
-        // Only fall back to localSecurityPin if business hasn't been synced remotely
-        if (!localSecurityPin) return false;
+  try {
+    const res = await fetch('/api/merchant/verify-pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessId, pin: cleanEntered }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.valid === true) {
+      if (typeof data?.token === 'string') {
+        setAppSessionToken(data.token);
       }
-    } catch (e) {
-      console.debug('[Supabase] verify_business_pin RPC fallback:', e);
+      return { valid: true };
     }
+    return {
+      valid: false,
+      error: data?.error || 'Invalid Security PIN for the selected business.',
+    };
+  } catch {
+    return { valid: false, error: 'Unable to reach PIN verification service.' };
   }
-
-  if (localSecurityPin) {
-    const expected = localSecurityPin.trim().toUpperCase();
-    const digitsOnly = expected.replace(/[^0-9]/g, '');
-    return cleanEntered === expected || (digitsOnly.length >= 4 && cleanEntered === digitsOnly);
-  }
-
-  return false;
 }
 
-export async function fetchBusinessesFromSupabase(): Promise<BusinessListing[]> {
+export async function fetchBusinessesResult(): Promise<{ ok: boolean; data: BusinessListing[] }> {
   const client = await getSupabase();
-  if (!client) return [];
+  if (!client) return { ok: false, data: [] };
   try {
     const { data, error } = await client
       .from('businesses')
       .select(BUSINESS_PUBLIC_COLUMNS)
       .order('created_at', { ascending: false });
-    if (error || !data) return [];
-    return data.map(rowToBusiness);
+    if (error || !data) return { ok: false, data: [] };
+    return { ok: true, data: data.map(rowToBusiness) };
   } catch (e) {
-    console.debug('[Supabase] fetchBusinessesFromSupabase error:', e);
-    return [];
+    console.debug('[Supabase] fetchBusinessesResult error:', e);
+    return { ok: false, data: [] };
   }
+}
+
+export async function fetchBusinessesFromSupabase(): Promise<BusinessListing[]> {
+  const res = await fetchBusinessesResult();
+  return res.data;
 }
 
 export async function fetchBusinessByIdFromSupabase(businessId: string): Promise<BusinessListing | null> {
@@ -693,20 +1151,25 @@ export async function fetchBusinessByIdFromSupabase(businessId: string): Promise
   }
 }
 
-export async function fetchRFQsFromSupabase(): Promise<SourcingRequest[]> {
+export async function fetchRFQsResult(): Promise<{ ok: boolean; data: SourcingRequest[] }> {
   const client = await getSupabase();
-  if (!client) return [];
+  if (!client) return { ok: false, data: [] };
   try {
     const { data, error } = await client
       .from('sourcing_requests')
       .select('*')
       .order('created_at', { ascending: false });
-    if (error || !data) return [];
-    return data.map(rowToRFQ);
+    if (error || !data) return { ok: false, data: [] };
+    return { ok: true, data: data.map(rowToRFQ) };
   } catch (e) {
-    console.debug('[Supabase] fetchRFQsFromSupabase error:', e);
-    return [];
+    console.debug('[Supabase] fetchRFQsResult error:', e);
+    return { ok: false, data: [] };
   }
+}
+
+export async function fetchRFQsFromSupabase(): Promise<SourcingRequest[]> {
+  const res = await fetchRFQsResult();
+  return res.data;
 }
 
 export async function fetchRFQByIdFromSupabase(rfqId: string): Promise<SourcingRequest | null> {
@@ -749,7 +1212,7 @@ export async function fetchPlatformUsersFromSupabase(): Promise<PlatformUserAcco
   try {
     const { data, error } = await client
       .from('platform_users')
-      .select('*')
+      .select(PLATFORM_USER_PUBLIC_COLUMNS)
       .order('created_at', { ascending: false });
     if (error || !data) return [];
     return data.map(rowToPlatformUser);
@@ -807,21 +1270,26 @@ export async function fetchReportsFromSupabase(): Promise<SuspiciousListingRepor
   }
 }
 
-export async function fetchTradeActivitiesFromSupabase(): Promise<TradeActivityItem[]> {
+export async function fetchTradeActivitiesResult(): Promise<{ ok: boolean; data: TradeActivityItem[] }> {
   const client = await getSupabase();
-  if (!client) return [];
+  if (!client) return { ok: false, data: [] };
   try {
     const { data, error } = await client
       .from('trade_activities')
       .select('*')
       .order('created_at', { ascending: false })
       .limit(50);
-    if (error || !data) return [];
-    return data.map(rowToTradeActivity);
+    if (error || !data) return { ok: false, data: [] };
+    return { ok: true, data: data.map(rowToTradeActivity) };
   } catch (e) {
-    console.debug('[Supabase] fetchTradeActivitiesFromSupabase error:', e);
-    return [];
+    console.debug('[Supabase] fetchTradeActivitiesResult error:', e);
+    return { ok: false, data: [] };
   }
+}
+
+export async function fetchTradeActivitiesFromSupabase(): Promise<TradeActivityItem[]> {
+  const res = await fetchTradeActivitiesResult();
+  return res.data;
 }
 
 /**
@@ -830,9 +1298,36 @@ export async function fetchTradeActivitiesFromSupabase(): Promise<TradeActivityI
  * ============================================================================
  */
 
+/**
+ * Maps editable merchant business fields only.
+ * Privileged verification tiers, ratings, review counts, claim flags, and PINs
+ * are excluded here and enforced server-side / via service_role triggers.
+ */
+const SAFE_CLIENT_DATA_IMAGE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function sanitizeClientHttpUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeClientImageUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const httpUrl = sanitizeClientHttpUrl(trimmed);
+  if (httpUrl) return httpUrl;
+  return trimmed.length <= 600_000 && SAFE_CLIENT_DATA_IMAGE.test(trimmed) ? trimmed : null;
+}
+
 export function businessToPayload(b: BusinessListing) {
   return {
-    id: b.id,
     name: b.name,
     tagline: b.tagline,
     tagline_pt: b.taglinePt,
@@ -852,23 +1347,13 @@ export function businessToPayload(b: BusinessListing) {
     phone: b.phone,
     whatsapp_number: b.whatsappNumber,
     email: b.email,
-    website: b.website,
+    website: sanitizeClientHttpUrl(b.website),
     year_established: b.yearEstablished,
     employee_count: b.employeeCount,
-    verification_tier: b.verification?.tier || 'tier_2_registered',
     registered_entity_name: b.verification?.registeredEntityName || b.name,
     registration_number: b.verification?.registrationNumber || '',
     registrar_authority: b.verification?.registrarAuthority || '',
     registration_year: b.verification?.registrationYear || 2022,
-    phone_verified: b.verification?.phoneVerified ?? true,
-    email_verified: b.verification?.emailVerified ?? true,
-    physical_site_audited: b.verification?.physicalSiteAudited ?? false,
-    audit_date: b.verification?.auditDate || '',
-    auditor_name: b.verification?.auditorName,
-    independent_certifications: b.verification?.independentCertifications || [],
-    self_claimed_certifications: b.verification?.selfClaimedCertifications || [],
-    verification_badge_url: b.verification?.verificationBadgeUrl,
-    suspicious_reports_count: b.verification?.suspiciousReportsCount || 0,
     afcfta_registered: b.tradeReadiness?.afcftaRegistered ?? true,
     countries_served: b.tradeReadiness?.countriesServed || [],
     export_experience_years: b.tradeReadiness?.exportExperienceYears || 0,
@@ -876,23 +1361,15 @@ export function businessToPayload(b: BusinessListing) {
     accepted_payment_methods: b.tradeReadiness?.acceptedPaymentMethods || [],
     trade_documents_ready: b.tradeReadiness?.tradeDocumentsReady || [],
     main_corridors: b.tradeReadiness?.mainCorridors || [],
-    cover_image: b.coverImage,
-    logo_image: b.logoImage,
+    cover_image: sanitizeClientImageUrl(b.coverImage),
+    logo_image: sanitizeClientImageUrl(b.logoImage),
     about: b.about,
     about_pt: b.aboutPt,
     about_fr: b.aboutFr,
     about_sw: b.aboutSw,
     about_ar: b.aboutAr,
-    rating: b.rating || 5.0,
-    review_count: b.reviewCount || 0,
-    claimed_by_owner: b.claimedByOwner ?? false,
-    security_pin: b.securityPin || '',
     is_sme_storefront: b.isSMEStorefront ?? false,
-    views_count: b.viewsCount || 0,
-    whatsapp_clicks_count: b.whatsappClicksCount || 0,
-    rfqs_received_count: b.rfqsReceivedCount || 0,
     products: b.products || [],
-    verification_details: b.verification || {},
     trade_readiness: b.tradeReadiness || {},
   };
 }
@@ -907,18 +1384,38 @@ export async function upsertBusinessToSupabaseWithResult(
 
   try {
     const { data: sessionData } = await client.auth.getSession();
-    const authUserId = sessionData?.session?.user?.id || (await getCurrentAuthUserId(client));
+    const sessionUser = sessionData?.session?.user || null;
+    const authUserId = sessionUser?.id || (await getCurrentAuthUserId(client));
     if (!authUserId) {
       return { ok: false, error: 'Active authenticated account session is required for cloud publishing.' };
     }
+    if (sessionUser && !isUserEmailVerified(sessionUser)) {
+      return { ok: false, error: 'Please verify your email address before publishing a business listing.' };
+    }
 
-    const payload: Record<string, any> = businessToPayload(b);
-    payload.owner_id = authUserId;
+    const editableFields = businessToPayload(b);
+    const { data: existingRow } = await client
+      .from('businesses')
+      .select('id')
+      .eq('id', b.id)
+      .maybeSingle();
 
-    const { error } = await client.from('businesses').upsert(payload, { onConflict: 'id' });
-    if (error) {
-      console.warn('[Supabase] upsertBusiness error:', error);
-      return { ok: false, error: error.message || 'Cloud database rejected the listing.' };
+    let writeError: any = null;
+    if (existingRow) {
+      const { error } = await client.from('businesses').update(editableFields).eq('id', b.id);
+      writeError = error;
+    } else {
+      const { error } = await client.from('businesses').insert({
+        id: b.id,
+        owner_id: authUserId,
+        ...editableFields,
+      });
+      writeError = error;
+    }
+
+    if (writeError) {
+      console.warn('[Supabase] saveBusiness error:', writeError);
+      return { ok: false, error: writeError.message || 'Cloud database rejected the listing.' };
     }
 
     // Also sync products into the normalized products table and remove deleted SKUs
@@ -1007,7 +1504,6 @@ export async function upsertRFQToSupabase(rfq: SourcingRequest): Promise<boolean
       description: rfq.description,
       status: rfq.status || 'open',
       whatsapp_contact: rfq.whatsappContact,
-      quotations_received_count: rfq.quotationsReceivedCount || 0,
     };
     if (authUserId) {
       payload.buyer_id = authUserId;
@@ -1081,53 +1577,47 @@ export async function upsertPlatformUserToSupabase(u: PlatformUserAccount): Prom
 
   try {
     const authUserId = await getCurrentAuthUserId(client);
-    if (authUserId) {
-      const { data: existingOwn } = await client
-        .from('platform_users')
-        .select('id')
-        .eq('auth_user_id', authUserId)
-        .maybeSingle();
+    if (!authUserId) return false;
 
-      if (existingOwn) {
-        const { error } = await client
-          .from('platform_users')
-          .update({
-            name: u.name,
-            phone: u.phone,
-            country: u.country,
-            country_code: u.countryCode,
-            organization_name: u.organizationName,
-            business_id: u.businessId,
-            security_pin: u.securityPin,
-            verification_tier: u.verificationTier,
-            notes: u.notes,
-            last_login_at: u.lastLoginAt || new Date().toISOString(),
-          })
-          .eq('auth_user_id', authUserId);
-        return !error;
-      }
+    const { data: existingOwn } = await client
+      .from('platform_users')
+      .select('id')
+      .eq('auth_user_id', authUserId)
+      .maybeSingle();
+
+    if (existingOwn) {
+      const { error } = await client
+        .from('platform_users')
+        .update({
+          name: u.name,
+          phone: u.phone,
+          country: u.country,
+          country_code: u.countryCode,
+          organization_name: u.organizationName,
+          business_id: u.businessId,
+          notes: u.notes,
+          last_login_at: u.lastLoginAt || new Date().toISOString(),
+        })
+        .eq('auth_user_id', authUserId);
+      return !error;
     }
 
     const payload: Record<string, any> = {
-      id: authUserId || u.id,
+      id: authUserId,
+      auth_user_id: authUserId,
       name: u.name,
       email: u.email,
       phone: u.phone,
       role: u.role === 'super_admin' ? 'merchant' : u.role,
-      status: u.status,
+      status: 'active',
       country: u.country,
       country_code: u.countryCode,
       organization_name: u.organizationName,
       business_id: u.businessId,
-      security_pin: u.securityPin,
-      verification_tier: u.verificationTier,
       notes: u.notes,
       last_login_at: u.lastLoginAt || new Date().toISOString(),
     };
-    if (authUserId) {
-      payload.auth_user_id = authUserId;
-    }
-    const { error } = await client.from('platform_users').upsert(payload, { onConflict: 'id' });
+    const { error } = await client.from('platform_users').insert(payload);
     return !error;
   } catch (e) {
     console.warn('[Supabase] upsertPlatformUser error:', e);
@@ -1160,7 +1650,7 @@ export async function insertReviewToSupabase(businessId: string, review: Busines
       author_role: review.authorRole,
       rating: review.rating,
       comment: review.comment,
-      verified_transaction: review.verifiedTransaction ?? true,
+      verified_transaction: false,
       status: 'published',
     };
     if (authUserId) {
@@ -1238,41 +1728,53 @@ export async function deleteReportFromSupabase(reportId: string): Promise<boolea
 }
 
 export async function insertTradeActivityToSupabase(activity: TradeActivityItem): Promise<boolean> {
-  const client = await getSupabase();
-  if (!client) return false;
-
   try {
-    const { error } = await client.from('trade_activities').upsert(
-      {
-        id: activity.id,
-        type: activity.type,
-        title: activity.title,
-        description: activity.description,
-        country: activity.country,
-        country_code: activity.countryCode,
-        value_usd: activity.valueUSD ?? null,
-        partner_country: activity.partnerCountry ?? null,
-        verified_badge: activity.verifiedBadge ?? null,
+    const headers = await getAuthHeaders();
+    const res = await fetch('/api/activities', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
       },
-      { onConflict: 'id' }
-    );
-    return !error;
+      body: JSON.stringify({ activity }),
+    });
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => ({}));
+    return Boolean(data?.ok);
   } catch (e) {
-    console.warn('[Supabase] insertTradeActivity error:', e);
+    console.warn('[Activity] Server insert error:', e);
     return false;
   }
 }
 
 /**
- * Synchronize local businesses to Supabase PostgreSQL table
+ * Legacy anon sync stub removed for security; Admin directory sync now runs via
+ * POST /api/admin/sync-businesses with Super Admin Bearer token and service_role.
  */
-export async function syncBusinessesToSupabase(businesses: BusinessListing[]): Promise<boolean> {
-  let okCount = 0;
-  for (const b of businesses) {
-    const res = await upsertBusinessToSupabase(b);
-    if (res) okCount++;
+export async function syncBusinessesToSupabase(
+  businesses: BusinessListing[],
+  adminToken?: string
+): Promise<{ ok: boolean; error?: string; syncedCount?: number }> {
+  if (!adminToken) {
+    return { ok: false, error: 'Super Admin authentication token required to sync directory.' };
   }
-  return okCount > 0 || businesses.length === 0;
+  try {
+    const res = await fetch('/api/admin/sync-businesses', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ businesses }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error || 'Database sync failed.' };
+    }
+    return { ok: true, syncedCount: data.syncedCount };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error syncing directory.' };
+  }
 }
 
 

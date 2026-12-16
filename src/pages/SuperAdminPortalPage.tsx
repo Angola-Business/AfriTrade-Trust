@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ShieldAlert,
@@ -49,7 +49,6 @@ import {
   UserStatus,
 } from '../types';
 import { ALL_AFRICAN_COUNTRIES } from '../utils/africanCountries';
-import { generateRandomPin } from '../utils/superAdminStorage';
 import {
   getSupabase,
   isSupabaseConfigured,
@@ -58,9 +57,15 @@ import {
   broadcastRealtimeUpdate,
   verifySupabaseDeployment,
   syncBusinessesToSupabase,
+  fetchAdminSnapshot,
+  AdminSnapshotData,
+  AdminSnapshotClaim,
   SupabaseVerificationReport,
 } from '../utils/supabaseClient';
+import { generateEntityId } from '../utils/superAdminStorage';
 import { AFRITRADE_PRODUCTION_SQL } from '../utils/productionSqlScript';
+
+type OwnershipClaimItem = AdminSnapshotClaim;
 
 interface SuperAdminPortalPageProps {
   businesses: BusinessListing[];
@@ -68,6 +73,9 @@ interface SuperAdminPortalPageProps {
   quotations: SupplierQuotation[];
   reports: SuspiciousListingReport[];
   users: PlatformUserAccount[];
+  realtimeSyncTick?: number;
+  onApplyAdminSnapshot?: (snapshot: AdminSnapshotData) => void;
+  onAdminAuthChange?: (authenticated: boolean) => void;
   onUpdateBusinesses: (businesses: BusinessListing[]) => void;
   onUpdateSourcingRequests: (rfqs: SourcingRequest[]) => void;
   onUpdateQuotations: (quotes: SupplierQuotation[]) => void;
@@ -83,6 +91,9 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   quotations,
   reports,
   users,
+  realtimeSyncTick = 0,
+  onApplyAdminSnapshot,
+  onAdminAuthChange,
   onUpdateBusinesses,
   onUpdateSourcingRequests,
   onUpdateQuotations,
@@ -92,9 +103,12 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
 }) => {
   // Server-backed Authentication State (token kept strictly in React memory)
   const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminStatusMode, setAdminStatusMode] = useState<'loading' | 'unclaimed' | 'env' | 'claimed'>('loading');
+  const [adminStatusMode, setAdminStatusMode] = useState<
+    'loading' | 'unclaimed' | 'claim_secret_required' | 'disabled' | 'env' | 'claimed'
+  >('loading');
   const [passkeyInput, setPasskeyInput] = useState('');
   const [confirmPasskeyInput, setConfirmPasskeyInput] = useState('');
+  const [claimSecretInput, setClaimSecretInput] = useState('');
   const [authError, setAuthError] = useState('');
   const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [pendingConfirmation, setPendingConfirmation] = useState<{
@@ -114,7 +128,13 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       .then((data) => {
         if (!active) return;
         const mode = data?.mode;
-        if (mode === 'unclaimed' || mode === 'env' || mode === 'claimed') {
+        if (
+          mode === 'unclaimed' ||
+          mode === 'claim_secret_required' ||
+          mode === 'disabled' ||
+          mode === 'env' ||
+          mode === 'claimed'
+        ) {
           setAdminStatusMode(mode);
         } else {
           setAdminStatusMode('env');
@@ -130,12 +150,17 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
 
   // Active Admin Tab
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'users' | 'businesses' | 'products' | 'rfqs' | 'quotations' | 'reports' | 'database'
+    'overview' | 'users' | 'businesses' | 'claims' | 'products' | 'rfqs' | 'quotations' | 'reports' | 'database'
   >('overview');
 
-  // Reveal PIN map: { [userId]: boolean }
-  const [revealedPins, setRevealedPins] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  // Ownership Claims Queue & One-Time PIN Rotation Display Modal
+  const [claimsQueue, setClaimsQueue] = useState<OwnershipClaimItem[]>([]);
+  const [isLoadingClaims, setIsLoadingClaims] = useState(false);
+  const [rotatedPinModal, setRotatedPinModal] = useState<{
+    businessName: string;
+    oneTimePin: string;
+    persistedToCloud: boolean;
+  } | null>(null);
 
   // User Filter & Search
   const [userSearch, setUserSearch] = useState('');
@@ -162,7 +187,6 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
     status: 'active' as UserStatus,
     country: 'Angola',
     organizationName: '',
-    securityPin: generateRandomPin(),
     notes: '',
   });
 
@@ -171,21 +195,122 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   const [diagnosticReport, setDiagnosticReport] = useState<SupabaseVerificationReport | null>(null);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isSyncingData, setIsSyncingData] = useState(false);
+  const [isRefreshingSnapshot, setIsRefreshingSnapshot] = useState(false);
+  const [serviceRoleConfigured, setServiceRoleConfigured] = useState<boolean | null>(null);
+  const [pinColumnProtected, setPinColumnProtected] = useState<boolean | null>(null);
+  const [hardenedSchemaApplied, setHardenedSchemaApplied] = useState<boolean | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  const onAdminAuthChangeRef = useRef(onAdminAuthChange);
+  onAdminAuthChangeRef.current = onAdminAuthChange;
+  const lastHandledSyncTickRef = useRef<number>(realtimeSyncTick);
+
+  useEffect(() => {
+    onAdminAuthChangeRef.current?.(isAuthenticated);
+    return () => {
+      onAdminAuthChangeRef.current?.(false);
+    };
+  }, [isAuthenticated]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
+    setTimeout(() => setToastMessage(null), 4000);
   };
+
+  // Server-backed Admin API helper (uses SUPABASE_SERVICE_ROLE_KEY when Supabase is configured)
+  const adminApiRequest = async (
+    path: string,
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    body?: unknown
+  ): Promise<{ ok: boolean; status: number; data: any; error?: string }> => {
+    if (!adminToken) {
+      return { ok: false, status: 401, data: null, error: 'Admin session expired. Please unlock console.' };
+    }
+    try {
+      const res = await fetch(path, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        setAdminToken(null);
+        return { ok: false, status: 401, data, error: 'Admin session expired. Please sign in again.' };
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, data, error: data?.error || `Server error (${res.status})` };
+      }
+      return { ok: true, status: res.status, data };
+    } catch (err: any) {
+      return { ok: false, status: 500, data: null, error: err?.message || 'Network error calling admin API.' };
+    }
+  };
+
+  const syncAdminSnapshot = useCallback(
+    async (tokenOverride?: string, silent = false) => {
+      const tokenToUse = tokenOverride || adminToken;
+      if (!tokenToUse) return;
+      setIsRefreshingSnapshot(true);
+      setIsLoadingClaims(true);
+      try {
+        const snap = await fetchAdminSnapshot(tokenToUse);
+        if (!snap) {
+          if (!silent) showToast('Could not fetch live snapshot from server.');
+          return;
+        }
+        setServiceRoleConfigured(snap.serviceRoleConfigured);
+        setPinColumnProtected(snap.pinColumnProtected ?? null);
+        if (snap.serviceRoleConfigured) {
+          setHardenedSchemaApplied(Boolean(snap.hardenedSchemaApplied));
+          onApplyAdminSnapshot?.(snap);
+        }
+        setClaimsQueue(snap.claims);
+        setLastSyncedAt(snap.syncedAt);
+        if (!silent) {
+          if (snap.serviceRoleConfigured) {
+            showToast('Live cloud database synchronized');
+          } else {
+            showToast('Configure SUPABASE_SERVICE_ROLE_KEY for full cloud admin sync.');
+          }
+        }
+      } finally {
+        setIsRefreshingSnapshot(false);
+        setIsLoadingClaims(false);
+      }
+    },
+    [adminToken, onApplyAdminSnapshot]
+  );
+
+  const loadClaimsQueue = async (tokenOverride?: string) => {
+    await syncAdminSnapshot(tokenOverride, true);
+  };
+
+  useEffect(() => {
+    if (!adminToken) return;
+    if (realtimeSyncTick > lastHandledSyncTickRef.current) {
+      lastHandledSyncTickRef.current = realtimeSyncTick;
+      void syncAdminSnapshot(adminToken, true);
+    }
+  }, [realtimeSyncTick, adminToken, syncAdminSnapshot]);
 
   const handleRunVerification = async () => {
     setIsVerifying(true);
     try {
-      const res = await verifySupabaseDeployment();
+      const res = await verifySupabaseDeployment(adminToken || undefined);
       setDiagnosticReport(res);
+      if (res.usedAdminDiagnostics) {
+        setServiceRoleConfigured(Boolean(res.serviceRoleConfigured));
+        setPinColumnProtected(res.pinColumnProtected ?? null);
+        setHardenedSchemaApplied(Boolean(res.hardenedSchemaApplied));
+      }
+      const total = Object.keys(res.tables).length;
       if (res.isAllHealthy) {
-        showToast('All 8 Supabase tables and Realtime channels are verified and healthy!');
+        showToast(`All ${total} Supabase tables, security hardening, and Realtime verified!`);
       } else {
-        showToast('Verification complete. Check table status summary.');
+        showToast('Verification complete. Check table and security readiness below.');
       }
     } catch (e: any) {
       showToast('Error verifying Supabase: ' + (e.message || 'Check logs'));
@@ -197,15 +322,15 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   const handleSyncToSupabase = async () => {
     setIsSyncingData(true);
     try {
-      const ok = await syncBusinessesToSupabase(businesses);
-      if (ok) {
-        showToast(`Synced ${businesses.length} verified listings to Supabase PostgreSQL!`);
+      const res = await syncBusinessesToSupabase(businesses, adminToken || undefined);
+      if (res.ok) {
+        showToast(`Persisted ${res.syncedCount || businesses.length} listings to Supabase PostgreSQL!`);
         await broadcastRealtimeUpdate('BUSINESS_UPDATED');
       } else {
-        showToast('Sync completed with local cache.');
+        showToast(`Cloud sync failed: ${res.error || 'Database did not confirm write.'}`);
       }
     } catch (e: any) {
-      showToast('Sync error: ' + e.message);
+      showToast('Sync error: ' + (e.message || 'Failed to sync directory.'));
     } finally {
       setIsSyncingData(false);
     }
@@ -243,13 +368,20 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       setAuthError('Passcodes do not match.');
       return;
     }
+    if (adminStatusMode === 'claim_secret_required' && !claimSecretInput.trim()) {
+      setAuthError('One-time ADMIN_CLAIM_SECRET from server environment is required.');
+      return;
+    }
 
     setIsAuthenticating(true);
     try {
       const res = await fetch('/api/admin/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passkey: trimmed }),
+        body: JSON.stringify({
+          passkey: trimmed,
+          claimSecret: claimSecretInput.trim() || undefined,
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data?.token) {
@@ -260,6 +392,8 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       setAdminStatusMode('claimed');
       setPasskeyInput('');
       setConfirmPasskeyInput('');
+      setClaimSecretInput('');
+      loadClaimsQueue(data.token);
       showToast('Super Admin governance passcode set and session unlocked');
     } catch {
       setAuthError('Network error while initializing admin passcode.');
@@ -291,6 +425,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       }
       setAdminToken(data.token);
       setPasskeyInput('');
+      loadClaimsQueue(data.token);
       showToast('Super Admin Master Access Granted');
     } catch {
       setAuthError('Unable to reach authentication server.');
@@ -321,6 +456,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
         return;
       }
       setAdminToken(data.token);
+      loadClaimsQueue(data.token);
       showToast('Verified via Cloud super_admin identity');
     } catch {
       setAuthError('Unable to verify Cloud admin session.');
@@ -345,51 +481,78 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
     showToast('Admin session locked');
   };
 
-  const handleCopy = (text: string, id: string) => {
+  const handleCopy = (text: string) => {
     navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
     showToast('Copied to clipboard');
   };
 
-  const togglePinReveal = (userId: string) => {
-    setRevealedPins((prev) => ({ ...prev, [userId]: !prev[userId] }));
-  };
-
-  // User Actions
-  const handleToggleUserStatus = (userId: string) => {
-    const updated = users.map((u) => {
-      if (u.id === userId) {
-        const nextStatus: UserStatus = u.status === 'active' ? 'suspended' : 'active';
-        return { ...u, status: nextStatus };
-      }
-      return u;
-    });
-    onUpdateUsers(updated);
-    showToast('User status updated');
-  };
-
-  const handleResetUserPin = (userId: string) => {
-    const freshPin = generateRandomPin();
-    const updated = users.map((u) => {
-      if (u.id === userId) {
-        return { ...u, securityPin: freshPin };
-      }
-      return u;
-    });
-    onUpdateUsers(updated);
-
-    // Also sync to business if linked
-    const targetUser = users.find((u) => u.id === userId);
-    if (targetUser && targetUser.businessId) {
-      const updatedBiz = businesses.map((b) =>
-        b.id === targetUser.businessId ? { ...b, securityPin: freshPin } : b
-      );
-      onUpdateBusinesses(updatedBiz);
+  // Rotate Security PIN strictly on the server (salted hash) and display one-time PIN once
+  const handleRotateBusinessPin = async (businessId: string, businessName: string) => {
+    const res = await adminApiRequest(`/api/admin/businesses/${encodeURIComponent(businessId)}/rotate-pin`, 'POST');
+    if (!res.ok || !res.data?.oneTimePin) {
+      showToast(`PIN rotation failed: ${res.error || 'Server rejected request.'}`);
+      return;
     }
+    setRotatedPinModal({
+      businessName,
+      oneTimePin: res.data.oneTimePin,
+      persistedToCloud: Boolean(res.data.persistedToCloud),
+    });
+    showToast('One-time Security PIN generated & hashed server-side');
+  };
 
-    setRevealedPins((prev) => ({ ...prev, [userId]: true }));
-    showToast(`Fresh Security PIN generated: ${freshPin}`);
+  // Ownership Claims Queue Actions
+  const handleApproveClaim = async (claim: OwnershipClaimItem) => {
+    const res = await adminApiRequest(`/api/admin/claims/${encodeURIComponent(claim.id)}/approve`, 'POST', {
+      adminNotes: 'Corporate documents verified by Super Admin',
+    });
+    if (!res.ok) {
+      showToast(`Approval failed: ${res.error}`);
+      return;
+    }
+    setClaimsQueue((prev) =>
+      prev.map((c) => (c.id === claim.id ? { ...c, status: 'approved', reviewedAt: new Date().toISOString() } : c))
+    );
+    const updatedBiz = businesses.map((b) =>
+      b.id === claim.businessId ? { ...b, claimedByOwner: true } : b
+    );
+    onUpdateBusinesses(updatedBiz);
+    if (res.data?.persistedToCloud) {
+      void broadcastRealtimeUpdate('ACTIVITY_LOGGED');
+    }
+    showToast(`Ownership approved for ${claim.businessName}`);
+  };
+
+  const handleRejectClaim = async (claim: OwnershipClaimItem) => {
+    const res = await adminApiRequest(`/api/admin/claims/${encodeURIComponent(claim.id)}/reject`, 'POST', {
+      adminNotes: 'Verification documents did not satisfy registry check',
+    });
+    if (!res.ok) {
+      showToast(`Rejection failed: ${res.error}`);
+      return;
+    }
+    setClaimsQueue((prev) =>
+      prev.map((c) => (c.id === claim.id ? { ...c, status: 'rejected', reviewedAt: new Date().toISOString() } : c))
+    );
+    showToast(`Ownership claim rejected for ${claim.businessName}`);
+  };
+
+  // User Actions (persisted via server service_role when Supabase configured)
+  const handleToggleUserStatus = async (userId: string) => {
+    const target = users.find((u) => u.id === userId);
+    if (!target) return;
+    const nextStatus: UserStatus = target.status === 'active' ? 'suspended' : 'active';
+    const nextUser = { ...target, status: nextStatus };
+
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest(`/api/admin/users/${encodeURIComponent(userId)}`, 'PUT', { user: nextUser });
+      if (!res.ok) {
+        showToast(`Cloud update failed: ${res.error}`);
+        return;
+      }
+    }
+    onUpdateUsers(users.map((u) => (u.id === userId ? nextUser : u)));
+    showToast(`User marked ${nextStatus}`);
   };
 
   const handleDeleteUser = (userId: string) => {
@@ -398,20 +561,26 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       message: 'Are you sure you want to permanently delete this user account? This action cannot be undone.',
       confirmLabel: 'Delete User',
       danger: true,
-      onConfirm: () => {
-        const updated = users.filter((u) => u.id !== userId);
-        onUpdateUsers(updated);
+      onConfirm: async () => {
+        if (isSupabaseConfigured()) {
+          const res = await adminApiRequest(`/api/admin/users/${encodeURIComponent(userId)}`, 'DELETE');
+          if (!res.ok) {
+            showToast(`Cloud delete failed: ${res.error}`);
+            return;
+          }
+        }
+        onUpdateUsers(users.filter((u) => u.id !== userId));
         showToast('User account deleted');
       },
     });
   };
 
-  const handleCreateUser = (e: React.FormEvent) => {
+  const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUserForm.name || !newUserForm.email) return;
 
     const newUser: PlatformUserAccount = {
-      id: `usr-${Date.now()}`,
+      id: generateEntityId('usr'),
       name: newUserForm.name,
       email: newUserForm.email,
       phone: newUserForm.phone || '+244 923 000 000',
@@ -419,10 +588,17 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       status: newUserForm.status,
       country: newUserForm.country,
       organizationName: newUserForm.organizationName || newUserForm.name,
-      securityPin: newUserForm.securityPin || generateRandomPin(),
       createdAt: new Date().toISOString(),
       notes: newUserForm.notes,
     };
+
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest('/api/admin/users', 'POST', { user: newUser });
+      if (!res.ok) {
+        showToast(`Cloud user creation failed: ${res.error}`);
+        return;
+      }
+    }
 
     onUpdateUsers([newUser, ...users]);
     setIsAddUserModalOpen(false);
@@ -434,41 +610,54 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       status: 'active',
       country: 'Angola',
       organizationName: '',
-      securityPin: generateRandomPin(),
       notes: '',
     });
-    showToast('New user account established');
+    showToast('New user account created');
   };
 
-  const handleSaveEditedUser = (e: React.FormEvent) => {
+  const handleSaveEditedUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUser) return;
-    const updated = users.map((u) => (u.id === editingUser.id ? editingUser : u));
-    onUpdateUsers(updated);
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest(`/api/admin/users/${encodeURIComponent(editingUser.id)}`, 'PUT', {
+        user: editingUser,
+      });
+      if (!res.ok) {
+        showToast(`Cloud user update failed: ${res.error}`);
+        return;
+      }
+    }
+    onUpdateUsers(users.map((u) => (u.id === editingUser.id ? editingUser : u)));
     setEditingUser(null);
     showToast('User details saved');
   };
 
-  // Business Actions
-  const handleUpgradeTier = (businessId: string, tier: VerificationTier) => {
-    const updated = businesses.map((b) => {
-      if (b.id === businessId) {
-        return {
-          ...b,
-          verification: {
-            ...b.verification,
-            tier,
-            phoneVerified: true,
-            emailVerified: true,
-            physicalSiteAudited: tier === 'tier_3_audited',
-            auditDate: new Date().toISOString().split('T')[0],
-          },
-        };
+  // Business Actions (persisted via server service_role when Supabase configured)
+  const handleUpgradeTier = async (businessId: string, tier: VerificationTier) => {
+    const target = businesses.find((b) => b.id === businessId);
+    if (!target) return;
+    const nextBiz: BusinessListing = {
+      ...target,
+      verification: {
+        ...target.verification,
+        tier,
+        phoneVerified: true,
+        emailVerified: true,
+        physicalSiteAudited: tier === 'tier_3_audited',
+        auditDate: new Date().toISOString().split('T')[0],
+      },
+    };
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest(`/api/admin/businesses/${encodeURIComponent(businessId)}`, 'PUT', {
+        business: nextBiz,
+      });
+      if (!res.ok) {
+        showToast(`Cloud verification update failed: ${res.error}`);
+        return;
       }
-      return b;
-    });
-    onUpdateBusinesses(updated);
-    showToast(`Business upgraded to ${tier.replace('_', ' ').toUpperCase()}`);
+    }
+    onUpdateBusinesses(businesses.map((b) => (b.id === businessId ? nextBiz : b)));
+    showToast(`Business updated to ${tier.replace(/_/g, ' ').toUpperCase()}`);
   };
 
   const handleDeleteBusiness = (businessId: string) => {
@@ -477,33 +666,51 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       message: 'Are you sure you want to permanently remove this verified enterprise listing from the directory?',
       confirmLabel: 'Delete Listing',
       danger: true,
-      onConfirm: () => {
-        const updated = businesses.filter((b) => b.id !== businessId);
-        onUpdateBusinesses(updated);
+      onConfirm: async () => {
+        if (isSupabaseConfigured()) {
+          const res = await adminApiRequest(`/api/admin/businesses/${encodeURIComponent(businessId)}`, 'DELETE');
+          if (!res.ok) {
+            showToast(`Cloud delete failed: ${res.error}`);
+            return;
+          }
+        }
+        onUpdateBusinesses(businesses.filter((b) => b.id !== businessId));
         showToast('Business listing removed');
       },
     });
   };
 
-  const handleSaveEditedBusiness = (e: React.FormEvent) => {
+  const handleSaveEditedBusiness = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingBusiness) return;
-    const updated = businesses.map((b) => (b.id === editingBusiness.id ? editingBusiness : b));
-    onUpdateBusinesses(updated);
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest(`/api/admin/businesses/${encodeURIComponent(editingBusiness.id)}`, 'PUT', {
+        business: editingBusiness,
+      });
+      if (!res.ok) {
+        showToast(`Cloud listing update failed: ${res.error}`);
+        return;
+      }
+    }
+    onUpdateBusinesses(businesses.map((b) => (b.id === editingBusiness.id ? editingBusiness : b)));
     setEditingBusiness(null);
     showToast('Business details updated');
   };
 
   // RFQ Actions
-  const handleToggleRFQStatus = (rfqId: string) => {
-    const updated = sourcingRequests.map((r) => {
-      if (r.id === rfqId) {
-        const nextStatus = r.status === 'open' ? 'closed' : 'open';
-        return { ...r, status: nextStatus as any };
+  const handleToggleRFQStatus = async (rfqId: string) => {
+    const target = sourcingRequests.find((r) => r.id === rfqId);
+    if (!target) return;
+    const nextStatus = target.status === 'open' ? 'closed' : 'open';
+    const nextRfq = { ...target, status: nextStatus as any };
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest(`/api/admin/rfqs/${encodeURIComponent(rfqId)}`, 'PUT', { rfq: nextRfq });
+      if (!res.ok) {
+        showToast(`Cloud RFQ update failed: ${res.error}`);
+        return;
       }
-      return r;
-    });
-    onUpdateSourcingRequests(updated);
+    }
+    onUpdateSourcingRequests(sourcingRequests.map((r) => (r.id === rfqId ? nextRfq : r)));
     showToast('Tender status toggled');
   };
 
@@ -513,9 +720,15 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       message: 'Are you sure you want to remove this sourcing tender from the marketplace?',
       confirmLabel: 'Remove Tender',
       danger: true,
-      onConfirm: () => {
-        const updated = sourcingRequests.filter((r) => r.id !== rfqId);
-        onUpdateSourcingRequests(updated);
+      onConfirm: async () => {
+        if (isSupabaseConfigured()) {
+          const res = await adminApiRequest(`/api/admin/rfqs/${encodeURIComponent(rfqId)}`, 'DELETE');
+          if (!res.ok) {
+            showToast(`Cloud RFQ deletion failed: ${res.error}`);
+            return;
+          }
+        }
+        onUpdateSourcingRequests(sourcingRequests.filter((r) => r.id !== rfqId));
         showToast('Sourcing tender removed');
       },
     });
@@ -528,23 +741,38 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       message: 'Are you sure you want to permanently delete this supplier quotation?',
       confirmLabel: 'Delete Bid',
       danger: true,
-      onConfirm: () => {
-        const updated = quotations.filter((q) => q.id !== quoteId);
-        onUpdateQuotations(updated);
+      onConfirm: async () => {
+        if (isSupabaseConfigured()) {
+          const res = await adminApiRequest(`/api/admin/quotations/${encodeURIComponent(quoteId)}`, 'DELETE');
+          if (!res.ok) {
+            showToast(`Cloud bid deletion failed: ${res.error}`);
+            return;
+          }
+        }
+        onUpdateQuotations(quotations.filter((q) => q.id !== quoteId));
         showToast('Supplier bid removed');
       },
     });
   };
 
   // Report Actions
-  const handleUpdateReportStatus = (
+  const handleUpdateReportStatus = async (
     reportId: string,
     newStatus: 'investigating' | 'resolved' | 'dismissed'
   ) => {
-    const updated = reports.map((rep) =>
-      rep.id === reportId ? { ...rep, status: newStatus } : rep
-    );
-    onUpdateReports(updated);
+    const target = reports.find((rep) => rep.id === reportId);
+    if (!target) return;
+    const nextRep = { ...target, status: newStatus };
+    if (isSupabaseConfigured()) {
+      const res = await adminApiRequest(`/api/admin/reports/${encodeURIComponent(reportId)}`, 'PUT', {
+        report: nextRep,
+      });
+      if (!res.ok) {
+        showToast(`Cloud report update failed: ${res.error}`);
+        return;
+      }
+    }
+    onUpdateReports(reports.map((rep) => (rep.id === reportId ? nextRep : rep)));
     showToast(`Report marked as ${newStatus}`);
   };
 
@@ -588,12 +816,22 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
       try {
         const parsed = JSON.parse(event.target?.result as string);
         if (parsed.data) {
-          if (Array.isArray(parsed.data.businesses)) onUpdateBusinesses(parsed.data.businesses);
+          if (Array.isArray(parsed.data.businesses)) {
+            const cleanBusinesses = (parsed.data.businesses as Array<Record<string, any>>).map(
+              ({ securityPin: _pin, ...rest }) => rest as BusinessListing
+            );
+            onUpdateBusinesses(cleanBusinesses);
+          }
           if (Array.isArray(parsed.data.sourcingRequests))
             onUpdateSourcingRequests(parsed.data.sourcingRequests);
           if (Array.isArray(parsed.data.quotations)) onUpdateQuotations(parsed.data.quotations);
           if (Array.isArray(parsed.data.reports)) onUpdateReports(parsed.data.reports);
-          if (Array.isArray(parsed.data.users)) onUpdateUsers(parsed.data.users);
+          if (Array.isArray(parsed.data.users)) {
+            const cleanUsers = (parsed.data.users as Array<Record<string, any>>).map(
+              ({ securityPin: _pin, ...rest }) => rest as PlatformUserAccount
+            );
+            onUpdateUsers(cleanUsers);
+          }
           showToast('Platform data imported successfully');
         } else {
           showToast('Invalid backup file format');
@@ -660,8 +898,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
         u.name.toLowerCase().includes(userSearch.toLowerCase()) ||
         u.email.toLowerCase().includes(userSearch.toLowerCase()) ||
         u.phone.toLowerCase().includes(userSearch.toLowerCase()) ||
-        (u.organizationName && u.organizationName.toLowerCase().includes(userSearch.toLowerCase())) ||
-        (u.securityPin && u.securityPin.toLowerCase().includes(userSearch.toLowerCase()));
+        (u.organizationName && u.organizationName.toLowerCase().includes(userSearch.toLowerCase()));
 
       const matchRole = userRoleFilter === 'all' || u.role === userRoleFilter;
       const matchStatus = userStatusFilter === 'all' || u.status === userStatusFilter;
@@ -698,9 +935,10 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
     );
   }, [businesses]);
 
-  // 1. UN-AUTHENTICATED LOCK SCREEN (Server-verified login or First-Run Claim Setup)
+  // 1. UN-AUTHENTICATED LOCK SCREEN (Server-verified login or Secret-Gated Claim Setup)
   if (!isAuthenticated) {
-    const isUnclaimed = adminStatusMode === 'unclaimed';
+    const isClaimFlow =
+      adminStatusMode === 'unclaimed' || adminStatusMode === 'claim_secret_required';
 
     return (
       <motion.div
@@ -728,10 +966,18 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
               Root Governance Console
             </span>
             <h2 className="text-xl font-extrabold text-white tracking-tight pt-1">
-              {isUnclaimed ? 'Initialize Admin Governance' : 'Super Admin Authentication'}
+              {adminStatusMode === 'disabled'
+                ? 'Admin Console Locked'
+                : isClaimFlow
+                ? 'Initialize Admin Governance'
+                : 'Super Admin Authentication'}
             </h2>
             <p className="text-xs text-neutral-400 leading-relaxed max-w-sm mx-auto">
-              {isUnclaimed
+              {adminStatusMode === 'disabled'
+                ? 'Configure ADMIN_PASSCODE or ADMIN_CLAIM_SECRET on the server to unlock root administration.'
+                : adminStatusMode === 'claim_secret_required'
+                ? 'Enter your one-time ADMIN_CLAIM_SECRET from the server environment and choose a governance passcode.'
+                : isClaimFlow
                 ? 'First-run setup: create your confidential governance passcode (minimum 8 characters) to lock this Super Admin portal.'
                 : 'Restricted portal for sovereign administrators to govern user access, directory verification, and platform controls.'}
             </p>
@@ -741,8 +987,31 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
             <div className="py-6 text-xs text-neutral-400 font-mono">
               Checking governance status...
             </div>
-          ) : isUnclaimed ? (
+          ) : adminStatusMode === 'disabled' ? (
+            <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-800/40 text-xs text-rose-200 font-mono">
+              Admin claim endpoint is disabled until ADMIN_PASSCODE or ADMIN_CLAIM_SECRET is set.
+            </div>
+          ) : isClaimFlow ? (
             <form onSubmit={handleClaimAdminPasskey} className="space-y-4 text-left">
+              {adminStatusMode === 'claim_secret_required' && (
+                <div>
+                  <label className="block text-xs font-mono uppercase text-neutral-400 mb-1.5 font-semibold">
+                    One-Time Claim Secret (ADMIN_CLAIM_SECRET)
+                  </label>
+                  <input
+                    type="password"
+                    value={claimSecretInput}
+                    onChange={(e) => {
+                      setClaimSecretInput(e.target.value);
+                      setAuthError('');
+                    }}
+                    placeholder="Enter server ADMIN_CLAIM_SECRET..."
+                    className="w-full bg-neutral-900 text-white font-mono text-sm px-4 py-3 rounded-xl focus:ring-1 focus:ring-white outline-none border border-neutral-800"
+                    required
+                  />
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-mono uppercase text-neutral-400 mb-1.5 font-semibold">
                   Set Governance Passcode (min 8 chars)
@@ -901,6 +1170,16 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
         <div className="flex items-center flex-wrap gap-2">
           <button
             type="button"
+            onClick={() => void syncAdminSnapshot(undefined, false)}
+            disabled={isRefreshingSnapshot}
+            title={lastSyncedAt ? `Last synced ${new Date(lastSyncedAt).toLocaleTimeString()}` : 'Refresh live cloud data'}
+            className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-850 disabled:opacity-50 text-emerald-300 hover:text-emerald-200 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer border border-neutral-800"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingSnapshot ? 'animate-spin' : ''}`} />
+            <span>{isRefreshingSnapshot ? 'Syncing...' : 'Refresh Live Data'}</span>
+          </button>
+          <button
+            type="button"
             onClick={onBackToDirectory}
             className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-850 text-neutral-300 hover:text-white rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer border border-neutral-800"
           >
@@ -925,6 +1204,34 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Actionable Cloud Sync & Schema Hardening Warning (only when incomplete) */}
+      {isSupabaseConfigured() &&
+        (serviceRoleConfigured === false || pinColumnProtected === false || hardenedSchemaApplied === false) && (
+          <div className="p-4 rounded-2xl bg-amber-950/40 border border-amber-700/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="flex items-start gap-2.5 text-amber-100">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold text-white">Cloud Admin Sync & Security Setup Incomplete</p>
+                <p className="text-amber-200/90 leading-relaxed">
+                  {serviceRoleConfigured === false
+                    ? 'Add SUPABASE_SERVICE_ROLE_KEY to your server environment so this console can read all global records and persist admin changes.'
+                    : 'The live database still uses the older schema. Run the updated Production SQL script in Supabase SQL Editor to isolate merchant PINs and enable the ownership claims table.'}
+                  {serviceRoleConfigured === false && pinColumnProtected === false
+                    ? ' Also run the updated Production SQL script in Supabase SQL Editor to protect the security_pin column.'
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('database')}
+              className="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-bold text-xs shrink-0 cursor-pointer"
+            >
+              Open Database Setup
+            </button>
+          </div>
+        )}
 
       {/* KPI Stats Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -1036,6 +1343,27 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
           <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-neutral-800 text-neutral-300">
             {businesses.length}
           </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('claims');
+            loadClaimsQueue();
+          }}
+          className={`px-4 py-2.5 rounded-xl font-bold transition-all whitespace-nowrap cursor-pointer flex items-center gap-2 ${
+            activeTab === 'claims'
+              ? 'bg-white text-black shadow-md'
+              : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
+          }`}
+        >
+          <UserCheck className="w-3.5 h-3.5" />
+          <span>Ownership Claims</span>
+          {claimsQueue.filter((c) => c.status === 'pending_review' || c.status === 'pending_otp').length > 0 && (
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-500/20 text-amber-300 font-bold">
+              {claimsQueue.filter((c) => c.status === 'pending_review' || c.status === 'pending_otp').length}
+            </span>
+          )}
         </button>
 
         <button
@@ -1244,7 +1572,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                     <th className="py-2.5 px-3">User / Entity</th>
                     <th className="py-2.5 px-3">Role</th>
                     <th className="py-2.5 px-3">Country</th>
-                    <th className="py-2.5 px-3">Security PIN</th>
+                    <th className="py-2.5 px-3">PIN Credential</th>
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3 text-right">Action</th>
                   </tr>
@@ -1273,33 +1601,9 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                       </td>
                       <td className="py-3 px-3 text-neutral-300 font-mono">{u.country}</td>
                       <td className="py-3 px-3">
-                        <div className="flex items-center gap-1.5 font-mono">
-                          <span className="text-white font-bold bg-neutral-900 px-2 py-0.5 rounded">
-                            {revealedPins[u.id] ? u.securityPin || 'NOT-SET' : '••••••'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => togglePinReveal(u.id)}
-                            className="p-1 hover:text-white text-neutral-500 transition-colors cursor-pointer"
-                            title="Toggle reveal"
-                          >
-                            {revealedPins[u.id] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                          {u.securityPin && (
-                            <button
-                              type="button"
-                              onClick={() => handleCopy(u.securityPin!, u.id)}
-                              className="p-1 hover:text-white text-neutral-500 transition-colors cursor-pointer"
-                              title="Copy PIN"
-                            >
-                              {copiedId === u.id ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          )}
-                        </div>
+                        <span className="text-neutral-400 font-mono text-[11px] bg-neutral-900 px-2 py-0.5 rounded">
+                          {u.businessId ? 'Server Hashed' : 'Session Only'}
+                        </span>
                       </td>
                       <td className="py-3 px-3">
                         <span
@@ -1368,7 +1672,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                 type="text"
                 value={userSearch}
                 onChange={(e) => setUserSearch(e.target.value)}
-                placeholder="Search user name, organization, email, or PIN..."
+                placeholder="Search user name, organization, email, or phone..."
                 className="w-full bg-black text-white text-xs pl-8 pr-3 py-2 rounded-lg outline-none font-medium placeholder-neutral-500 focus:ring-1 focus:ring-white"
               />
             </div>
@@ -1406,7 +1710,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   <th className="py-2.5 px-3">Role</th>
                   <th className="py-2.5 px-3">Contact Details</th>
                   <th className="py-2.5 px-3">Country</th>
-                  <th className="py-2.5 px-3">Security PIN / Access Key</th>
+                  <th className="py-2.5 px-3">PIN Security</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3 text-right">Admin Actions</th>
                 </tr>
@@ -1465,44 +1769,21 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                       </td>
 
                       <td className="py-3 px-3">
-                        <div className="flex items-center gap-1.5 font-mono">
-                          <span className="text-white font-bold bg-black px-2.5 py-1 rounded border border-neutral-800 tracking-wider">
-                            {revealedPins[u.id] ? u.securityPin || 'NOT-SET' : '••••••••'}
+                        <div className="flex items-center gap-2 font-mono">
+                          <span className="text-neutral-300 text-[11px] bg-black px-2.5 py-1 rounded border border-neutral-800">
+                            {u.businessId ? 'Hashed Server-Side' : 'Session Auth'}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => togglePinReveal(u.id)}
-                            className="p-1.5 hover:text-white text-neutral-400 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
-                            title={revealedPins[u.id] ? 'Hide PIN' : 'Reveal PIN'}
-                          >
-                            {revealedPins[u.id] ? (
-                              <EyeOff className="w-3.5 h-3.5" />
-                            ) : (
-                              <Eye className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                          {u.securityPin && (
+                          {u.businessId && (
                             <button
                               type="button"
-                              onClick={() => handleCopy(u.securityPin!, u.id)}
-                              className="p-1.5 hover:text-white text-neutral-400 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
-                              title="Copy PIN"
+                              onClick={() => handleRotateBusinessPin(u.businessId!, u.organizationName || u.name)}
+                              className="px-2 py-1 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 rounded text-[10px] transition-colors cursor-pointer flex items-center gap-1 border border-amber-500/20"
+                              title="Rotate One-Time PIN"
                             >
-                              {copiedId === u.id ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Rotate PIN</span>
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => handleResetUserPin(u.id)}
-                            className="p-1.5 hover:text-amber-400 text-neutral-500 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
-                            title="Generate Fresh PIN"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                          </button>
                         </div>
                       </td>
 
@@ -1688,21 +1969,14 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                       </td>
 
                       <td className="py-3 px-3 font-mono text-white font-bold">
-                        <div className="flex items-center gap-1">
-                          <span className="bg-black px-2 py-0.5 rounded text-[11px] border border-neutral-800">
-                            {b.securityPin || 'AFR-PENDING'}
-                          </span>
-                          {b.securityPin && (
-                            <button
-                              type="button"
-                              onClick={() => handleCopy(b.securityPin!, b.id)}
-                              className="p-1 hover:text-white text-neutral-500"
-                              title="Copy PIN"
-                            >
-                              <Copy className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRotateBusinessPin(b.id, b.name)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/25 text-[10px] font-semibold transition-colors cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Rotate One-Time PIN</span>
+                        </button>
                       </td>
 
                       <td className="py-3 px-3 text-right">
@@ -1749,6 +2023,96 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: OWNERSHIP CLAIMS REVIEW QUEUE */}
+      {activeTab === 'claims' && (
+        <div className="space-y-4 bg-neutral-950 rounded-2xl p-6 border border-neutral-900">
+          <div className="flex items-center justify-between flex-wrap gap-3">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <UserCheck className="w-5 h-5 text-white" />
+                <span>Business Ownership Claims Queue</span>
+              </h2>
+              <p className="text-xs text-neutral-400 font-mono">
+                Review corporate email OTP status and incorporation claims before granting listing ownership.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadClaimsQueue()}
+              disabled={isLoadingClaims}
+              className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer border border-neutral-800"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingClaims ? 'animate-spin' : ''}`} />
+              <span>Refresh Claims</span>
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {claimsQueue.length === 0 ? (
+              <div className="py-12 text-center text-neutral-500 font-mono text-xs">
+                No ownership claim requests recorded yet.
+              </div>
+            ) : (
+              claimsQueue.map((claim) => (
+                <div
+                  key={claim.id}
+                  className="p-4 bg-neutral-900/60 rounded-xl border border-neutral-900 flex flex-col md:flex-row md:items-center justify-between gap-4 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center flex-wrap gap-2">
+                      <span className="font-bold text-white text-sm">{claim.businessName}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
+                          claim.status === 'approved'
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : claim.status === 'rejected'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                        }`}
+                      >
+                        {claim.status.replace('_', ' ')}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-neutral-800 text-neutral-300">
+                        {claim.otpVerified ? 'OTP Verified' : 'Admin Doc Check'}
+                      </span>
+                    </div>
+                    <p className="text-neutral-300">
+                      Claimant: <strong className="text-white">{claim.claimantName}</strong> ({claim.claimantRole}) · {claim.officialEmail}
+                    </p>
+                    <p className="text-[11px] text-neutral-500 font-mono">
+                      Ref: {claim.id} · Document: {claim.proofType.replace(/_/g, ' ')}
+                    </p>
+                  </div>
+
+                  {claim.status !== 'approved' && claim.status !== 'rejected' ? (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleApproveClaim(claim)}
+                        className="px-3 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 rounded-lg font-semibold cursor-pointer border border-emerald-500/30"
+                      >
+                        Approve Ownership
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRejectClaim(claim)}
+                        className="px-3 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 rounded-lg font-semibold cursor-pointer border border-rose-500/25"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] font-mono text-neutral-400">
+                      Reviewed {claim.reviewedAt ? claim.reviewedAt.split('T')[0] : ''}
+                    </span>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}
@@ -2069,7 +2433,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-md"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>{isVerifying ? 'Testing 8 Tables...' : 'Verify Live Deployment'}</span>
+                  <span>{isVerifying ? 'Testing Cloud Tables...' : 'Verify Live Deployment'}</span>
                 </button>
 
                 <button
@@ -2139,12 +2503,35 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                     </span>
                   </div>
 
+                  {diagnosticReport.usedAdminDiagnostics && (
+                    <div className="flex flex-wrap gap-1.5 pt-1 font-mono text-[10px]">
+                      {[
+                        { label: 'Service Role Key', ok: Boolean(diagnosticReport.serviceRoleConfigured) },
+                        { label: 'Session Secret', ok: Boolean(diagnosticReport.sessionSecretConfigured) },
+                        { label: 'PIN Column Protected', ok: diagnosticReport.pinColumnProtected === true },
+                        { label: 'Hardened Schema', ok: Boolean(diagnosticReport.hardenedSchemaApplied) },
+                        { label: 'Email OTP (Optional)', ok: Boolean(diagnosticReport.resendConfigured) },
+                      ].map((flag) => (
+                        <span
+                          key={flag.label}
+                          className={`px-2 py-0.5 rounded border ${
+                            flag.ok
+                              ? 'bg-emerald-500/10 border-emerald-700/40 text-emerald-300'
+                              : 'bg-amber-500/10 border-amber-700/40 text-amber-200'
+                          }`}
+                        >
+                          {flag.ok ? 'OK' : 'PENDING'}: {flag.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   {totalCount === 0 ? (
                     <p className="text-[11px] font-mono text-neutral-300">
                       Cloud database credentials are not active in this runtime environment. Configure environment variables or apply the production SQL script below.
                     </p>
                   ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[11px]">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 font-mono text-[11px]">
                       {entries.map(([tableName, statusInfo]) => {
                         const isOk = statusInfo.status === 'OK';
                         return (
@@ -2160,7 +2547,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                               {isOk ? (
                                 <span className="text-emerald-400 font-bold flex items-center gap-1 shrink-0">
                                   <Check className="w-3 h-3 text-emerald-400" />
-                                  OK
+                                  {typeof statusInfo.count === 'number' ? statusInfo.count : 'OK'}
                                 </span>
                               ) : (
                                 <span className="text-rose-400 font-bold flex items-center gap-1 shrink-0">
@@ -2515,27 +2902,8 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   />
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-neutral-400 font-semibold">Generated Security PIN</label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setNewUserForm({ ...newUserForm, securityPin: generateRandomPin() })
-                      }
-                      className="text-amber-400 hover:underline text-[10px] font-mono cursor-pointer"
-                    >
-                      Regenerate
-                    </button>
-                  </div>
-                  <input
-                    type="text"
-                    value={newUserForm.securityPin}
-                    onChange={(e) =>
-                      setNewUserForm({ ...newUserForm, securityPin: e.target.value })
-                    }
-                    className="w-full bg-black text-white font-mono font-bold px-3.5 py-2.5 rounded-xl outline-none border border-neutral-800"
-                  />
+                <div className="p-3 rounded-xl bg-neutral-900 text-neutral-400 text-[11px] font-mono">
+                  Access credentials are hashed server-side and never stored in plaintext. Rotate merchant Security PINs directly from the directory or users table.
                 </div>
 
                 <div className="pt-2 flex items-center justify-end gap-2">
@@ -2659,17 +3027,20 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   />
                 </div>
 
-                <div>
-                  <label className="block text-neutral-400 mb-1 font-semibold">Security PIN Code</label>
-                  <input
-                    type="text"
-                    value={editingUser.securityPin || ''}
-                    onChange={(e) =>
-                      setEditingUser({ ...editingUser, securityPin: e.target.value })
-                    }
-                    className="w-full bg-black text-white font-mono font-bold px-3.5 py-2.5 rounded-xl outline-none border border-neutral-800"
-                  />
-                </div>
+                {editingUser.businessId && (
+                  <div className="p-3 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-between gap-3">
+                    <span className="text-neutral-400 text-[11px] font-mono">
+                      Merchant PINs are salted hashes on the server.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRotateBusinessPin(editingUser.businessId!, editingUser.organizationName || editingUser.name)}
+                      className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg font-semibold text-xs cursor-pointer"
+                    >
+                      Rotate One-Time PIN
+                    </button>
+                  </div>
+                )}
 
                 <div className="pt-2 flex items-center justify-end gap-2">
                   <button
@@ -2802,7 +3173,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                   <div>
                     <label className="block text-neutral-400 mb-1 font-semibold">Verification Tier</label>
                     <select
@@ -2821,20 +3192,18 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                       <option value="tier_3_audited">Tier 3 (Site Audited)</option>
                       <option value="tier_2_registered">Tier 2 (Registered)</option>
                       <option value="tier_1_basic">Tier 1 (Basic)</option>
+                      <option value="unverified">Unverified</option>
                     </select>
                   </div>
 
-                  <div>
-                    <label className="block text-neutral-400 mb-1 font-semibold">Security PIN Code</label>
-                    <input
-                      type="text"
-                      value={editingBusiness.securityPin || ''}
-                      onChange={(e) =>
-                        setEditingBusiness({ ...editingBusiness, securityPin: e.target.value })
-                      }
-                      className="w-full bg-black text-white font-mono font-bold px-3.5 py-2.5 rounded-xl outline-none border border-neutral-800"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRotateBusinessPin(editingBusiness.id, editingBusiness.name)}
+                    className="w-full py-2.5 px-3.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold rounded-xl border border-amber-500/25 transition-colors cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Rotate One-Time PIN</span>
+                  </button>
                 </div>
 
                 <div className="pt-1">
@@ -2873,6 +3242,55 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   </button>
                 </div>
               </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* MODAL: ONE-TIME ROTATED PIN DISPLAY */}
+      <AnimatePresence>
+        {rotatedPinModal && (
+          <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-neutral-950 rounded-3xl p-6 max-w-md w-full border border-amber-500/40 space-y-4 shadow-2xl"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-amber-400 flex items-center gap-2">
+                  <Key className="w-4 h-4" />
+                  <span>One-Time Rotated Security PIN</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setRotatedPinModal(null)}
+                  className="text-neutral-400 hover:text-white cursor-pointer"
+                >
+                  <XCircle className="w-5 h-5" />
+                </button>
+              </div>
+              <p className="text-xs text-neutral-300">
+                A new Security PIN for <strong className="text-white">{rotatedPinModal.businessName}</strong> has been hashed on the server. Copy and deliver it once—it cannot be viewed again.
+              </p>
+              <div className="p-4 bg-black rounded-2xl border border-neutral-800 flex items-center justify-between gap-3">
+                <span className="font-mono text-xl font-extrabold tracking-widest text-white select-all">
+                  {rotatedPinModal.oneTimePin}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(rotatedPinModal.oneTimePin)}
+                  className="px-3 py-1.5 bg-white text-black font-bold text-xs rounded-lg hover:bg-neutral-200 cursor-pointer flex items-center gap-1"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </button>
+              </div>
+              <p className="text-[11px] font-mono text-neutral-500">
+                {rotatedPinModal.persistedToCloud
+                  ? 'Persisted to Supabase salted hash store.'
+                  : 'Stored in server memory hash store (configure SUPABASE_SERVICE_ROLE_KEY for DB persistence).'}
+              </p>
             </motion.div>
           </div>
         )}

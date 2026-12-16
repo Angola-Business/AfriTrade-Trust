@@ -14,6 +14,7 @@ import { LanguageCode } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { ALL_AFRICAN_COUNTRIES, getAfricanCountryByName } from '../utils/africanCountries';
 import { getCountryCenter, triggerQuotaExceededEvent } from '../utils/africaCoordinates';
+import { getAuthHeaders } from '../utils/supabaseClient';
 import { AfricanTradeMap } from '../components/AfricanTradeMap';
 
 interface CrossBorderAdvisorPageProps {
@@ -30,6 +31,7 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
   const [buyerCountry, setBuyerCountry] = useState('Namibia');
   const [productCategory, setProductCategory] = useState('Packaging & Containers');
   const [loading, setLoading] = useState(false);
+  const [advisorNotice, setAdvisorNotice] = useState<string | null>(null);
   const [adviceData, setAdviceData] = useState<any>(null);
   const [mapsLoading, setMapsLoading] = useState(false);
   const [corridorHubs, setCorridorHubs] = useState<{
@@ -47,12 +49,14 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
     setLoading(true);
     setMapsLoading(true);
     setCorridorHubs(null);
+    setAdvisorNotice(null);
 
     try {
+      const authHeaders = await getAuthHeaders();
       const [advisorRes, mapsRes] = await Promise.allSettled([
         fetch('/api/ai/trade-advisor', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             supplierCountry,
             buyerCountry,
@@ -61,7 +65,7 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
         }),
         fetch('/api/ai/maps-grounding', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             query: `Key commercial seaports, dry ports, and border customs stations connecting ${supplierCountry} and ${buyerCountry} for freight shipments`,
             lat: (originCenter.lat + destCenter.lat) / 2,
@@ -85,6 +89,11 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
           groundingSources: Array.isArray(raw.groundingSources) ? raw.groundingSources : [],
         });
       } else {
+        if (advisorRes.status === 'fulfilled' && advisorRes.value.status === 401) {
+          setAdvisorNotice('Sign in via Access Portal for live AI & Google Search grounded trade advice; showing verified static corridor reference below.');
+        } else if (advisorRes.status === 'fulfilled' && advisorRes.value.status === 429) {
+          setAdvisorNotice('Hourly AI query quota reached; showing verified static corridor reference below.');
+        }
         fallbackAdvice();
       }
 
@@ -237,6 +246,11 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
       </div>
 
       {/* Results Dossier */}
+      {advisorNotice && (
+        <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-700/40 text-amber-200 text-xs">
+          {advisorNotice}
+        </div>
+      )}
       {adviceData && (
         <motion.div
           initial={{ opacity: 0, scale: 0.98 }}
@@ -302,7 +316,10 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
                 Verified Trade References (Google Search Grounding)
               </span>
               <div className="flex flex-wrap gap-2">
-                {adviceData.groundingSources.slice(0, 6).map((src: any, i: number) => (
+                {adviceData.groundingSources
+                  .filter((src: any) => typeof src?.uri === 'string' && /^https?:\/\//i.test(src.uri))
+                  .slice(0, 6)
+                  .map((src: any, i: number) => (
                   <a
                     key={i}
                     href={src.uri}
@@ -335,7 +352,9 @@ export const CrossBorderAdvisorPage: React.FC<CrossBorderAdvisorPageProps> = ({
                   )}
                   {corridorHubs?.mapsSources && corridorHubs.mapsSources.length > 0 && (
                     <div className="flex flex-wrap gap-2 pt-1">
-                      {corridorHubs.mapsSources.map((src, i) => (
+                      {corridorHubs.mapsSources
+                        .filter((src) => typeof src?.uri === 'string' && /^https?:\/\//i.test(src.uri))
+                        .map((src, i) => (
                         <a
                           key={i}
                           href={src.uri}

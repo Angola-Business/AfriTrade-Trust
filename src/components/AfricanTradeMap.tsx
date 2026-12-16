@@ -259,13 +259,130 @@ export const AfricanTradeMap: React.FC<AfricanTradeMapProps> = ({
   }
 
   if (!apiKey) {
+    const haversineKm = corridor
+      ? (() => {
+          const R = 6371;
+          const dLat = ((corridor.destLat - corridor.originLat) * Math.PI) / 180;
+          const dLon = ((corridor.destLng - corridor.originLng) * Math.PI) / 180;
+          const a =
+            Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos((corridor.originLat * Math.PI) / 180) *
+              Math.cos((corridor.destLat * Math.PI) / 180) *
+              Math.sin(dLon / 2) *
+              Math.sin(dLon / 2);
+          return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+        })()
+      : null;
+
     return (
-      <div className={`${heightClassName} w-full rounded-2xl bg-neutral-900/80 border border-neutral-800 flex flex-col items-center justify-center p-6 text-center space-y-2`}>
-        <MapPin className="w-6 h-6 text-neutral-500" />
-        <p className="text-xs font-semibold text-white">Interactive Google Map Connecting</p>
-        <p className="text-[11px] text-neutral-400 max-w-md font-mono">
-          Maps API key configuration pending runtime activation. Restart dev server if recently provisioned.
-        </p>
+      <div className="w-full rounded-2xl bg-neutral-900/80 border border-neutral-800 p-5 space-y-4">
+        {corridor ? (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <RouteIcon className="w-4 h-4 text-emerald-400" />
+                <span>
+                  {corridor.originLabel} → {corridor.destLabel}
+                </span>
+              </div>
+              {haversineKm !== null && (
+                <span className="font-mono text-[11px] text-emerald-400">
+                  {haversineKm.toLocaleString()} km continental corridor
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-black/70 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-mono uppercase text-neutral-500">Origin Hub</span>
+                <p className="text-white font-semibold">{corridor.originLabel}</p>
+                <p className="text-[11px] font-mono text-neutral-400">
+                  {corridor.originLat.toFixed(4)}, {corridor.originLng.toFixed(4)}
+                </p>
+              </div>
+              <div className="p-3.5 rounded-xl bg-black/70 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-mono uppercase text-neutral-500">Destination Hub</span>
+                <p className="text-white font-semibold">{corridor.destLabel}</p>
+                <p className="text-[11px] font-mono text-neutral-400">
+                  {corridor.destLat.toFixed(4)}, {corridor.destLng.toFixed(4)}
+                </p>
+              </div>
+            </div>
+            <a
+              href={`https://www.google.com/maps/dir/?api=1&origin=${corridor.originLat},${corridor.originLng}&destination=${corridor.destLat},${corridor.destLng}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white text-black font-bold text-xs hover:bg-neutral-200 transition-colors"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+              <span>Open Corridor Directions in Google Maps</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <MapPin className="w-4 h-4 text-emerald-400" />
+                <span>Verified Continental Locations ({markerEntries.length})</span>
+              </div>
+              <span className="text-[11px] font-mono text-neutral-400">
+                GPS-verified industrial hubs & outbound Google Maps links
+              </span>
+            </div>
+            {markerEntries.length === 0 ? (
+              <p className="text-xs text-neutral-400 font-mono py-6 text-center">
+                No verified business coordinates available yet.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto pr-1">
+                {markerEntries.map(({ business, position, exactGps }) => (
+                  <div
+                    key={business.id}
+                    className="p-3.5 rounded-xl bg-black/70 border border-neutral-800 space-y-2 text-xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-white font-semibold truncate">{business.name}</p>
+                        <p className="text-[11px] text-neutral-400 truncate">
+                          {business.city}, {business.country}
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-mono text-emerald-400 shrink-0">
+                        Trust {calculateRealtimeTrustScore(business).score}
+                      </span>
+                    </div>
+                    <p className="text-[10px] font-mono text-neutral-500">
+                      {exactGps ? 'GPS Verified' : 'Regional Hub'}: {position.lat.toFixed(3)}, {position.lng.toFixed(3)}
+                    </p>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      {onSelectBusiness && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectBusiness(business)}
+                          className="px-2.5 py-1 rounded-lg bg-white text-black font-bold text-[11px] hover:bg-neutral-200 cursor-pointer"
+                        >
+                          View Profile
+                        </button>
+                      )}
+                      <a
+                        href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                          `${business.name} ${business.city} ${business.country}`
+                        )}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] text-neutral-300 hover:text-white hover:underline"
+                      >
+                        <Navigation className="w-3 h-3" />
+                        <span>Google Maps</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }

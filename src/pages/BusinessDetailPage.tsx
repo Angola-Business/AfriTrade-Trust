@@ -36,6 +36,7 @@ import { calculateRealtimeTrustScore, getDefaultReviewsForBusiness } from '../ut
 import { TRANSLATIONS } from '../i18n/translations';
 import { AfricanTradeMap } from '../components/AfricanTradeMap';
 import { getCountryCenter, triggerQuotaExceededEvent } from '../utils/africaCoordinates';
+import { getAuthHeaders } from '../utils/supabaseClient';
 
 interface BusinessDetailPageProps {
   business: BusinessListing;
@@ -116,9 +117,10 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
     setMapsInsightsLoading(true);
     const coords = business.gpsCoordinates || getCountryCenter(business.countryCode);
     try {
+      const authHeaders = await getAuthHeaders();
       const res = await fetch('/api/ai/maps-grounding', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           query: `Commercial ports, cargo terminals, customs clearance hubs, and industrial logistics parks near ${business.city}, ${business.country}`,
           lat: coords.lat,
@@ -553,7 +555,9 @@ export const BusinessDetailPage: React.FC<BusinessDetailPageProps> = ({
                 )}
                 {mapsInsights.mapsSources.length > 0 && (
                   <div className="flex flex-wrap gap-2 pt-1">
-                    {mapsInsights.mapsSources.map((src, i) => (
+                    {mapsInsights.mapsSources
+                      .filter((src) => typeof src?.uri === 'string' && /^https?:\/\//i.test(src.uri))
+                      .map((src, i) => (
                       <a
                         key={i}
                         href={src.uri}

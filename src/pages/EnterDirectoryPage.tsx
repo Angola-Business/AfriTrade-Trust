@@ -14,15 +14,25 @@ import { BusinessListing, LanguageCode } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { ALL_AFRICAN_COUNTRIES, getAfricanCountryByName } from '../utils/africanCountries';
 import {
+  isSupabaseConfigured,
+  ensureSupabaseConfigured,
   signInWithSupabase,
   signUpWithSupabase,
+  isUserEmailVerified,
+  isEmailNotConfirmedError,
+  getPendingVerificationEmail,
+  setPendingVerificationEmail,
   verifyBusinessPin,
+  registerBusinessPin,
+  setAppSessionToken,
 } from '../utils/supabaseClient';
+import { generateRandomPin, generateEntityId } from '../utils/superAdminStorage';
+import { VerifyEmailPrompt } from '../components/VerifyEmailPrompt';
 
 interface EnterDirectoryPageProps {
   businesses: BusinessListing[];
   onLoginSuccess: (userType: 'merchant' | 'buyer', business?: BusinessListing, name?: string) => void;
-  onAddBusiness?: (newBiz: BusinessListing) => void;
+  onAddBusiness?: (newBiz: BusinessListing) => Promise<{ syncedToCloud?: boolean; error?: string } | void> | void;
   onSyncUserRecord?: (userRecord: {
     role: 'merchant' | 'buyer';
     name: string;
@@ -35,6 +45,8 @@ interface EnterDirectoryPageProps {
   currentUser?: { role: 'merchant' | 'buyer'; business?: BusinessListing; name?: string } | null;
   onSignOut?: () => void;
   currentLang?: LanguageCode;
+  authCallbackError?: string | null;
+  onClearAuthCallbackError?: () => void;
 }
 
 export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
@@ -46,6 +58,8 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
   currentUser,
   onSignOut,
   currentLang = 'en',
+  authCallbackError = null,
+  onClearAuthCallbackError,
 }) => {
   const t = TRANSLATIONS[currentLang] || TRANSLATIONS.en;
   const [role, setRole] = useState<'merchant' | 'buyer'>('buyer');
@@ -58,20 +72,27 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
   const [signedIn, setSignedIn] = useState(false);
 
   // Cloud Auth Integration State
-  const [authMode, setAuthMode] = useState<'standard' | 'cloud'>('standard');
+  const [authMode, setAuthMode] = useState<'standard' | 'cloud'>(() =>
+    isSupabaseConfigured() ? 'cloud' : 'standard'
+  );
   const [cloudEmail, setCloudEmail] = useState('');
   const [cloudPassword, setCloudPassword] = useState('');
   const [cloudAuthType, setCloudAuthType] = useState<'signin' | 'signup'>('signin');
   const [authError, setAuthError] = useState('');
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
+  const [pendingVerifyEmail, setPendingVerifyEmail] = useState<string | null>(() => {
+    const stored = getPendingVerificationEmail();
+    return stored || null;
+  });
+  const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
 
   const buildQuickMerchant = (merchantName: string, countryName: string, contactEmail?: string, contactPhone?: string): BusinessListing => {
     const countryData = getAfricanCountryByName(countryName);
-    const secureDigits = Math.floor(100000 + Math.random() * 900000).toString();
+    const bizId = generateEntityId('biz');
     return {
-      id: `biz-${Date.now()}`,
+      id: bizId,
       name: merchantName.trim(),
-      tagline: 'Verified African Commercial Enterprise',
+      tagline: 'Commercial Enterprise on AfriTrade Trust',
       country: countryData.name,
       countryCode: countryData.code,
       city: `${countryData.name} Commercial Hub`,
@@ -85,19 +106,18 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       email: contactEmail || 'contact@enterprise.com',
       yearEstablished: 2022,
       employeeCount: '25-50 employees',
-      securityPin: `AFR-${secureDigits}`,
       verification: {
-        tier: 'tier_2_registered',
+        tier: 'unverified',
         registeredEntityName: merchantName.trim(),
-        registrationNumber: `REG-${Date.now().toString().slice(-6)}`,
+        registrationNumber: `REG-${bizId.slice(-6).toUpperCase()}`,
         registrarAuthority: countryData.authority,
         registrationYear: 2022,
-        phoneVerified: true,
-        emailVerified: true,
+        phoneVerified: false,
+        emailVerified: false,
         physicalSiteAudited: false,
-        auditDate: new Date().toISOString().split('T')[0],
-        independentCertifications: ['National Commercial Registry Matched'],
-        selfClaimedCertifications: ['AfCFTA Export Readiness'],
+        auditDate: '',
+        independentCertifications: [],
+        selfClaimedCertifications: [],
         suspiciousReportsCount: 0,
       },
       tradeReadiness: {
@@ -111,10 +131,10 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       },
       products: [
         {
-          id: `p-${Date.now()}`,
+          id: generateEntityId('prod'),
           name: 'Commercial Wholesale Goods',
           category: 'Industrial & Commercial Supply',
-          description: 'Export-grade wholesale inventory ready for regional delivery.',
+          description: 'Wholesale inventory ready for regional delivery.',
           unitPriceUSD: 1.0,
           moq: '500 units',
           leadTimeDays: 7,
@@ -122,12 +142,12 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
           imageUrl: 'https://images.unsplash.com/photo-1586528116311-ad8dd3c8310d?auto=format&fit=crop&w=600&q=80',
         },
       ],
-      about: `${merchantName.trim()} is an African enterprise registered in ${countryData.name}.`,
+      about: `${merchantName.trim()} is a commercial enterprise operating in ${countryData.name}.`,
       coverImage: 'https://images.unsplash.com/photo-1586528116311-ad8dd3c8310d?auto=format&fit=crop&w=1200&q=80',
       logoImage: 'https://images.unsplash.com/photo-1563986768609-322da13575f3?auto=format&fit=crop&w=200&q=80',
-      rating: 5.0,
+      rating: 0,
       reviewCount: 0,
-      claimedByOwner: true,
+      claimedByOwner: false,
       viewsCount: 1,
       whatsappClicksCount: 0,
       rfqsReceivedCount: 0,
@@ -143,26 +163,67 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
 
     try {
       let signedUserMeta: any = null;
+      const trimmedEmail = cloudEmail.trim();
+      onClearAuthCallbackError?.();
+
       if (cloudAuthType === 'signup') {
         const displayName =
           role === 'merchant'
-            ? newMerchantName.trim() || 'Verified Merchant'
-            : buyerOrg.trim() || cloudEmail.split('@')[0];
-        const { user, error } = await signUpWithSupabase(cloudEmail, cloudPassword, {
-          role,
-          name: displayName,
-          country: newMerchantCountry,
-        });
+            ? newMerchantName.trim() || 'Merchant Account'
+            : buyerOrg.trim() || trimmedEmail.split('@')[0];
+        const redirectTarget =
+          typeof window !== 'undefined'
+            ? `${window.location.origin}${role === 'merchant' ? '/list-business' : '/sign-in'}`
+            : undefined;
+        const { user, session, error } = await signUpWithSupabase(
+          trimmedEmail,
+          cloudPassword,
+          {
+            role,
+            name: displayName,
+            country: newMerchantCountry,
+          },
+          { emailRedirectTo: redirectTarget }
+        );
         if (error) {
-          setAuthError(error);
+          const lowerErr = error.toLowerCase();
+          if (lowerErr.includes('already registered') || lowerErr.includes('already exists')) {
+            setCloudAuthType('signin');
+            setAuthError('An account with this email already exists. Please sign in.');
+          } else {
+            setAuthError(error);
+          }
+          setIsSubmittingAuth(false);
+          return;
+        }
+        if (!session || !isUserEmailVerified(user)) {
+          setPendingVerificationEmail(trimmedEmail);
+          setPendingVerifyEmail(trimmedEmail);
+          setVerifyNotice(null);
           setIsSubmittingAuth(false);
           return;
         }
         signedUserMeta = user?.user_metadata;
       } else {
-        const { user, error } = await signInWithSupabase(cloudEmail, cloudPassword);
-        if (error) {
-          setAuthError(error);
+        const { user, session, error } = await signInWithSupabase(trimmedEmail, cloudPassword);
+        if (error && isEmailNotConfirmedError(error)) {
+          setPendingVerificationEmail(trimmedEmail);
+          setPendingVerifyEmail(trimmedEmail);
+          setVerifyNotice(
+            'Your email address has not been verified yet. Confirm the link in your inbox or resend a new one below.'
+          );
+          setIsSubmittingAuth(false);
+          return;
+        }
+        if (error || !session) {
+          setAuthError(error || 'Sign-in failed. Please check your email and password.');
+          setIsSubmittingAuth(false);
+          return;
+        }
+        if (!isUserEmailVerified(user)) {
+          setPendingVerificationEmail(trimmedEmail);
+          setPendingVerifyEmail(trimmedEmail);
+          setVerifyNotice('Please verify your email address before accessing your account.');
           setIsSubmittingAuth(false);
           return;
         }
@@ -170,17 +231,16 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       }
 
       setSignedIn(true);
-      setTimeout(() => {
+      setTimeout(async () => {
         const resolvedRole: 'merchant' | 'buyer' =
           signedUserMeta?.role === 'merchant' || signedUserMeta?.role === 'buyer'
             ? signedUserMeta.role
             : role;
 
         if (resolvedRole === 'merchant') {
-          let matched =
-            businesses.find((b) => b.id === selectedBizId) ||
-            businesses.find((b) => b.email?.toLowerCase() === cloudEmail.trim().toLowerCase()) ||
-            businesses[0];
+          let matched = businesses.find(
+            (b) => b.email?.toLowerCase() === cloudEmail.trim().toLowerCase()
+          );
 
           if (!matched && (newMerchantName.trim() || signedUserMeta?.name)) {
             matched = buildQuickMerchant(
@@ -188,7 +248,10 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
               signedUserMeta?.country || newMerchantCountry,
               cloudEmail
             );
-            onAddBusiness?.(matched);
+            const addRes = await onAddBusiness?.(matched);
+            if (!addRes || addRes.syncedToCloud !== false) {
+              await registerBusinessPin(matched.id, generateRandomPin());
+            }
           }
 
           onSyncUserRecord?.({
@@ -233,9 +296,9 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
         }
         setIsSubmittingAuth(true);
         try {
-          const isValidPin = await verifyBusinessPin(matched.id, passcode, matched.securityPin);
-          if (!isValidPin) {
-            setAuthError('Invalid Security PIN for the selected business.');
+          const pinRes = await verifyBusinessPin(matched.id, passcode);
+          if (!pinRes.valid) {
+            setAuthError(pinRes.error || 'Invalid Security PIN for the selected business.');
             setIsSubmittingAuth(false);
             return;
           }
@@ -248,9 +311,28 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       }
 
       if (!matched && newMerchantName.trim()) {
+        const chosenPin = passcode.trim();
+        if (chosenPin.length < 6) {
+          setAuthError('Security PIN must be at least 6 characters.');
+          return;
+        }
+        if (await ensureSupabaseConfigured()) {
+          setAuthMode('cloud');
+          setCloudAuthType('signup');
+          setAuthError('Create and verify a Cloud Account before registering a new business.');
+          return;
+        }
         matched = buildQuickMerchant(newMerchantName.trim(), newMerchantCountry, undefined, phone);
-        matched.securityPin = passcode.trim() || matched.securityPin;
-        onAddBusiness?.(matched);
+        const addRes = await onAddBusiness?.(matched);
+        if (addRes && addRes.syncedToCloud === false && addRes.error) {
+          setAuthError(addRes.error);
+          return;
+        }
+        const regRes = await registerBusinessPin(matched.id, chosenPin);
+        if (!regRes.ok) {
+          setAuthError(regRes.error || 'Could not register Security PIN on the server.');
+          return;
+        }
       }
 
       if (!matched) {
@@ -274,6 +356,22 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       }, 650);
     } else {
       const name = buyerOrg.trim() || 'Pan-African Commercial Buyer';
+      setIsSubmittingAuth(true);
+      try {
+        const res = await fetch('/api/auth/buyer-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && typeof data?.token === 'string') {
+          setAppSessionToken(data.token);
+        }
+      } catch {
+        // Proceed gracefully if network unavailable
+      } finally {
+        setIsSubmittingAuth(false);
+      }
       onSyncUserRecord?.({
         role: 'buyer',
         name,
@@ -358,6 +456,54 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
           </div>
         </div>
       </motion.div>
+    );
+  }
+
+  if (pendingVerifyEmail) {
+    return (
+      <div className="max-w-lg mx-auto pt-6">
+        <VerifyEmailPrompt
+          email={pendingVerifyEmail}
+          context={role === 'merchant' ? 'list-business' : 'directory'}
+          redirectPath={role === 'merchant' ? '/list-business' : '/sign-in'}
+          variant="card"
+          initialNotice={verifyNotice || authCallbackError}
+          onVerified={({ email: verifiedEmail, name: verifiedName, role: verifiedRole }) => {
+            setPendingVerifyEmail(null);
+            setVerifyNotice(null);
+            const resolvedRole: 'merchant' | 'buyer' = verifiedRole || role;
+            const matched =
+              resolvedRole === 'merchant'
+                ? businesses.find((b) => b.email?.toLowerCase() === verifiedEmail.toLowerCase())
+                : undefined;
+            const displayName =
+              matched?.name || verifiedName || newMerchantName.trim() || buyerOrg.trim() || verifiedEmail.split('@')[0];
+            onLoginSuccess(resolvedRole, matched, displayName);
+            if (resolvedRole === 'merchant') {
+              onNavigate(matched ? 'sme-hub' : 'list-business');
+            } else {
+              onNavigate('marketplace');
+            }
+          }}
+          onGoToSignIn={(targetEmail) => {
+            setPendingVerificationEmail(null);
+            setPendingVerifyEmail(null);
+            setVerifyNotice(null);
+            setAuthMode('cloud');
+            setCloudAuthType('signin');
+            setCloudEmail(targetEmail);
+            setAuthError('');
+          }}
+          onChangeEmail={(targetEmail) => {
+            setPendingVerifyEmail(null);
+            setVerifyNotice(null);
+            setAuthMode('cloud');
+            setCloudAuthType('signup');
+            setCloudEmail(targetEmail);
+            setAuthError('');
+          }}
+        />
+      </div>
     );
   }
 
@@ -487,9 +633,9 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
             </div>
           </div>
 
-          {authError && (
-            <div className="p-3 rounded-xl bg-red-950/60 border border-red-800/40 text-red-300 text-xs">
-              {authError}
+          {(authError || authCallbackError) && (
+            <div className="p-3 rounded-xl bg-red-950/60 ring-1 ring-inset ring-red-800/40 text-red-300 text-xs">
+              {authError || authCallbackError}
             </div>
           )}
 
