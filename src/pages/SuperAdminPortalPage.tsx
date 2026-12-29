@@ -153,14 +153,9 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
     'overview' | 'users' | 'businesses' | 'claims' | 'products' | 'rfqs' | 'quotations' | 'reports' | 'database'
   >('overview');
 
-  // Ownership Claims Queue & One-Time PIN Rotation Display Modal
+  // Ownership Claims Queue
   const [claimsQueue, setClaimsQueue] = useState<OwnershipClaimItem[]>([]);
   const [isLoadingClaims, setIsLoadingClaims] = useState(false);
-  const [rotatedPinModal, setRotatedPinModal] = useState<{
-    businessName: string;
-    oneTimePin: string;
-    persistedToCloud: boolean;
-  } | null>(null);
 
   // User Filter & Search
   const [userSearch, setUserSearch] = useState('');
@@ -484,21 +479,6 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
   const handleCopy = (text: string) => {
     navigator.clipboard.writeText(text);
     showToast('Copied to clipboard');
-  };
-
-  // Rotate Security PIN strictly on the server (salted hash) and display one-time PIN once
-  const handleRotateBusinessPin = async (businessId: string, businessName: string) => {
-    const res = await adminApiRequest(`/api/admin/businesses/${encodeURIComponent(businessId)}/rotate-pin`, 'POST');
-    if (!res.ok || !res.data?.oneTimePin) {
-      showToast(`PIN rotation failed: ${res.error || 'Server rejected request.'}`);
-      return;
-    }
-    setRotatedPinModal({
-      businessName,
-      oneTimePin: res.data.oneTimePin,
-      persistedToCloud: Boolean(res.data.persistedToCloud),
-    });
-    showToast('One-time Security PIN generated & hashed server-side');
   };
 
   // Ownership Claims Queue Actions
@@ -1462,8 +1442,8 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
               </div>
               <p className="text-xs text-neutral-400 leading-relaxed">
                 As Super Administrator, you retain absolute authority to enforce AfCFTA integrity
-                standards, regulate cross-border enterprise verifications, inspect private Security
-                PINs, suspend compromised actors, and ensure legitimate direct trade between verified
+                standards, regulate cross-border enterprise verifications, review ownership claims,
+                suspend compromised actors, and ensure legitimate direct trade between verified
                 African manufacturers and global buyers.
               </p>
 
@@ -1481,9 +1461,9 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   <p className="text-[10px] text-neutral-400">Preferential tariff documents ready</p>
                 </div>
                 <div className="p-3 bg-neutral-900 rounded-xl space-y-1">
-                  <span className="text-[10px] text-neutral-500 font-mono">SECURITY PIN PROTOCOL</span>
-                  <div className="text-sm font-bold text-white">AFR-6X Cryptographic</div>
-                  <p className="text-[10px] text-neutral-400">One-view client / Admin master reveal</p>
+                  <span className="text-[10px] text-neutral-500 font-mono">AUTH PROTOCOL</span>
+                  <div className="text-sm font-bold text-white">Verified Cloud Auth</div>
+                  <p className="text-[10px] text-neutral-400">Email verification enforced (no PIN login)</p>
                 </div>
               </div>
             </div>
@@ -1517,7 +1497,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                 >
                   <span className="flex items-center gap-2">
                     <Lock className="w-4 h-4 text-amber-400" />
-                    <span>Manage Security PINs</span>
+                    <span>Manage User Accounts</span>
                   </span>
                   <span className="font-mono text-[10px]">{users.length} Users</span>
                 </button>
@@ -1572,7 +1552,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                     <th className="py-2.5 px-3">User / Entity</th>
                     <th className="py-2.5 px-3">Role</th>
                     <th className="py-2.5 px-3">Country</th>
-                    <th className="py-2.5 px-3">PIN Credential</th>
+                    <th className="py-2.5 px-3">Authentication</th>
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3 text-right">Action</th>
                   </tr>
@@ -1602,7 +1582,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                       <td className="py-3 px-3 text-neutral-300 font-mono">{u.country}</td>
                       <td className="py-3 px-3">
                         <span className="text-neutral-400 font-mono text-[11px] bg-neutral-900 px-2 py-0.5 rounded">
-                          {u.businessId ? 'Server Hashed' : 'Session Only'}
+                          Cloud Auth
                         </span>
                       </td>
                       <td className="py-3 px-3">
@@ -1649,8 +1629,8 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                 <span>Users & Access Control Master</span>
               </h2>
               <p className="text-xs text-neutral-400 font-mono">
-                Manage all registered merchants, commercial buyers, and administrators. View & reset
-                PINs, suspend bad actors, and enforce security policies.
+                Manage all registered merchants, commercial buyers, and administrators. Update roles,
+                suspend bad actors, and enforce security policies.
               </p>
             </div>
 
@@ -1710,7 +1690,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   <th className="py-2.5 px-3">Role</th>
                   <th className="py-2.5 px-3">Contact Details</th>
                   <th className="py-2.5 px-3">Country</th>
-                  <th className="py-2.5 px-3">PIN Security</th>
+                  <th className="py-2.5 px-3">Authentication</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3 text-right">Admin Actions</th>
                 </tr>
@@ -1769,22 +1749,9 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                       </td>
 
                       <td className="py-3 px-3">
-                        <div className="flex items-center gap-2 font-mono">
-                          <span className="text-neutral-300 text-[11px] bg-black px-2.5 py-1 rounded border border-neutral-800">
-                            {u.businessId ? 'Hashed Server-Side' : 'Session Auth'}
-                          </span>
-                          {u.businessId && (
-                            <button
-                              type="button"
-                              onClick={() => handleRotateBusinessPin(u.businessId!, u.organizationName || u.name)}
-                              className="px-2 py-1 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 rounded text-[10px] transition-colors cursor-pointer flex items-center gap-1 border border-amber-500/20"
-                              title="Rotate One-Time PIN"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>Rotate PIN</span>
-                            </button>
-                          )}
-                        </div>
+                        <span className="text-neutral-300 text-[11px] font-mono bg-black px-2.5 py-1 rounded border border-neutral-800">
+                          Verified Email
+                        </span>
                       </td>
 
                       <td className="py-3 px-3">
@@ -1914,7 +1881,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                   <th className="py-2.5 px-3">Location</th>
                   <th className="py-2.5 px-3">Tier</th>
                   <th className="py-2.5 px-3">AfCFTA Trade</th>
-                  <th className="py-2.5 px-3">Security PIN</th>
+                  <th className="py-2.5 px-3">Auth Mode</th>
                   <th className="py-2.5 px-3 text-right">Verification Controls</th>
                 </tr>
               </thead>
@@ -1968,15 +1935,8 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                         )}
                       </td>
 
-                      <td className="py-3 px-3 font-mono text-white font-bold">
-                        <button
-                          type="button"
-                          onClick={() => handleRotateBusinessPin(b.id, b.name)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/25 text-[10px] font-semibold transition-colors cursor-pointer"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>Rotate One-Time PIN</span>
-                        </button>
+                      <td className="py-3 px-3 font-mono text-neutral-400 text-[11px]">
+                        Verified Email
                       </td>
 
                       <td className="py-3 px-3 text-right">
@@ -2401,7 +2361,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
             </h2>
             <p className="text-xs text-neutral-400 font-mono">
               Export and import full system datasets including all 54 country verifications, user
-              credentials, Security PINs, RFQs, and quotations.
+              records, RFQs, and quotations.
             </p>
           </div>
 
@@ -2903,7 +2863,7 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                 </div>
 
                 <div className="p-3 rounded-xl bg-neutral-900 text-neutral-400 text-[11px] font-mono">
-                  Access credentials are hashed server-side and never stored in plaintext. Rotate merchant Security PINs directly from the directory or users table.
+                  Users authenticate through verified email and password accounts managed by Cloud Auth.
                 </div>
 
                 <div className="pt-2 flex items-center justify-end gap-2">
@@ -3028,17 +2988,8 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                 </div>
 
                 {editingUser.businessId && (
-                  <div className="p-3 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-between gap-3">
-                    <span className="text-neutral-400 text-[11px] font-mono">
-                      Merchant PINs are salted hashes on the server.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleRotateBusinessPin(editingUser.businessId!, editingUser.organizationName || editingUser.name)}
-                      className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg font-semibold text-xs cursor-pointer"
-                    >
-                      Rotate One-Time PIN
-                    </button>
+                  <div className="p-3 rounded-xl bg-neutral-900 text-neutral-400 text-[11px] font-mono">
+                    Merchant account sign-in is handled via verified email and password authentication.
                   </div>
                 )}
 
@@ -3196,14 +3147,9 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
                     </select>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleRotateBusinessPin(editingBusiness.id, editingBusiness.name)}
-                    className="w-full py-2.5 px-3.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold rounded-xl border border-amber-500/25 transition-colors cursor-pointer flex items-center justify-center gap-2"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Rotate One-Time PIN</span>
-                  </button>
+                  <div className="p-2.5 rounded-xl bg-neutral-900 text-neutral-400 text-[11px] font-mono flex items-center">
+                    Authenticated via verified email &amp; password
+                  </div>
                 </div>
 
                 <div className="pt-1">
@@ -3247,54 +3193,6 @@ export const SuperAdminPortalPage: React.FC<SuperAdminPortalPageProps> = ({
         )}
       </AnimatePresence>
 
-      {/* MODAL: ONE-TIME ROTATED PIN DISPLAY */}
-      <AnimatePresence>
-        {rotatedPinModal && (
-          <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-neutral-950 rounded-3xl p-6 max-w-md w-full border border-amber-500/40 space-y-4 shadow-2xl"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-amber-400 flex items-center gap-2">
-                  <Key className="w-4 h-4" />
-                  <span>One-Time Rotated Security PIN</span>
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setRotatedPinModal(null)}
-                  className="text-neutral-400 hover:text-white cursor-pointer"
-                >
-                  <XCircle className="w-5 h-5" />
-                </button>
-              </div>
-              <p className="text-xs text-neutral-300">
-                A new Security PIN for <strong className="text-white">{rotatedPinModal.businessName}</strong> has been hashed on the server. Copy and deliver it once—it cannot be viewed again.
-              </p>
-              <div className="p-4 bg-black rounded-2xl border border-neutral-800 flex items-center justify-between gap-3">
-                <span className="font-mono text-xl font-extrabold tracking-widest text-white select-all">
-                  {rotatedPinModal.oneTimePin}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleCopy(rotatedPinModal.oneTimePin)}
-                  className="px-3 py-1.5 bg-white text-black font-bold text-xs rounded-lg hover:bg-neutral-200 cursor-pointer flex items-center gap-1"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </button>
-              </div>
-              <p className="text-[11px] font-mono text-neutral-500">
-                {rotatedPinModal.persistedToCloud
-                  ? 'Persisted to Supabase salted hash store.'
-                  : 'Stored in server memory hash store (configure SUPABASE_SERVICE_ROLE_KEY for DB persistence).'}
-              </p>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
 
       {/* MODAL: IN-APP CONFIRMATION DIALOG */}
       <AnimatePresence>

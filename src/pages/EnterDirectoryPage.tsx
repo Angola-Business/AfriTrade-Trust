@@ -6,27 +6,21 @@ import {
   ArrowRight,
   UserCheck,
   Lock,
-  Phone,
   CheckCircle2,
   Mail,
 } from 'lucide-react';
 import { BusinessListing, LanguageCode } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
-import { ALL_AFRICAN_COUNTRIES, getAfricanCountryByName } from '../utils/africanCountries';
+import { getAfricanCountryByName } from '../utils/africanCountries';
 import {
-  isSupabaseConfigured,
-  ensureSupabaseConfigured,
   signInWithSupabase,
   signUpWithSupabase,
   isUserEmailVerified,
   isEmailNotConfirmedError,
   getPendingVerificationEmail,
   setPendingVerificationEmail,
-  verifyBusinessPin,
-  registerBusinessPin,
-  setAppSessionToken,
 } from '../utils/supabaseClient';
-import { generateRandomPin, generateEntityId } from '../utils/superAdminStorage';
+import { generateEntityId } from '../utils/superAdminStorage';
 import { VerifyEmailPrompt } from '../components/VerifyEmailPrompt';
 
 interface EnterDirectoryPageProps {
@@ -63,18 +57,12 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
 }) => {
   const t = TRANSLATIONS[currentLang] || TRANSLATIONS.en;
   const [role, setRole] = useState<'merchant' | 'buyer'>('buyer');
-  const [selectedBizId, setSelectedBizId] = useState(businesses[0]?.id || '');
   const [buyerOrg, setBuyerOrg] = useState('');
-  const [phone, setPhone] = useState('');
-  const [passcode, setPasscode] = useState('');
   const [newMerchantName, setNewMerchantName] = useState('');
-  const [newMerchantCountry, setNewMerchantCountry] = useState('Angola');
+  const [newMerchantCountry] = useState('Angola');
   const [signedIn, setSignedIn] = useState(false);
 
-  // Cloud Auth Integration State
-  const [authMode, setAuthMode] = useState<'standard' | 'cloud'>(() =>
-    isSupabaseConfigured() ? 'cloud' : 'standard'
-  );
+  // Cloud Auth State (sole authentication method)
   const [cloudEmail, setCloudEmail] = useState('');
   const [cloudPassword, setCloudPassword] = useState('');
   const [cloudAuthType, setCloudAuthType] = useState<'signin' | 'signup'>('signin');
@@ -86,7 +74,7 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
   });
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
 
-  const buildQuickMerchant = (merchantName: string, countryName: string, contactEmail?: string, contactPhone?: string): BusinessListing => {
+  const buildQuickMerchant = (merchantName: string, countryName: string, contactEmail?: string): BusinessListing => {
     const countryData = getAfricanCountryByName(countryName);
     const bizId = generateEntityId('biz');
     return {
@@ -101,8 +89,8 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       supportedLanguages: ['en', countryData.primaryLang],
       businessType: 'manufacturer',
       industry: 'Industrial & Commercial Supply',
-      phone: contactPhone || '+244923000000',
-      whatsappNumber: contactPhone || '+244923000000',
+      phone: '+244923000000',
+      whatsappNumber: '+244923000000',
       email: contactEmail || 'contact@enterprise.com',
       yearEstablished: 2022,
       employeeCount: '25-50 employees',
@@ -239,25 +227,22 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
 
         if (resolvedRole === 'merchant') {
           let matched = businesses.find(
-            (b) => b.email?.toLowerCase() === cloudEmail.trim().toLowerCase()
+            (b) => b.email?.toLowerCase() === trimmedEmail.toLowerCase()
           );
 
           if (!matched && (newMerchantName.trim() || signedUserMeta?.name)) {
             matched = buildQuickMerchant(
-              newMerchantName.trim() || signedUserMeta?.name || cloudEmail.split('@')[0],
+              newMerchantName.trim() || signedUserMeta?.name || trimmedEmail.split('@')[0],
               signedUserMeta?.country || newMerchantCountry,
-              cloudEmail
+              trimmedEmail
             );
-            const addRes = await onAddBusiness?.(matched);
-            if (!addRes || addRes.syncedToCloud !== false) {
-              await registerBusinessPin(matched.id, generateRandomPin());
-            }
+            await onAddBusiness?.(matched);
           }
 
           onSyncUserRecord?.({
             role: 'merchant',
-            name: matched?.name || newMerchantName || cloudEmail.split('@')[0],
-            email: cloudEmail,
+            name: matched?.name || newMerchantName || trimmedEmail.split('@')[0],
+            email: trimmedEmail,
             country: matched?.country || newMerchantCountry,
             businessId: matched?.id,
           });
@@ -265,11 +250,11 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
           onNavigate('sme-hub');
         } else {
           const buyerName =
-            buyerOrg.trim() || signedUserMeta?.name || cloudEmail.split('@')[0];
+            buyerOrg.trim() || signedUserMeta?.name || trimmedEmail.split('@')[0];
           onSyncUserRecord?.({
             role: 'buyer',
             name: buyerName,
-            email: cloudEmail,
+            email: trimmedEmail,
             country: signedUserMeta?.country || newMerchantCountry,
           });
           onLoginSuccess('buyer', undefined, buyerName);
@@ -280,109 +265,6 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
       setAuthError(err.message || 'Authentication error');
     } finally {
       setIsSubmittingAuth(false);
-    }
-  };
-
-  const handleSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError('');
-
-    if (role === 'merchant') {
-      let matched = businesses.find((b) => b.id === selectedBizId);
-      if (matched && !newMerchantName.trim()) {
-        if (!passcode.trim()) {
-          setAuthError('Security PIN is required to access an existing business account.');
-          return;
-        }
-        setIsSubmittingAuth(true);
-        try {
-          const pinRes = await verifyBusinessPin(matched.id, passcode);
-          if (!pinRes.valid) {
-            setAuthError(pinRes.error || 'Invalid Security PIN for the selected business.');
-            setIsSubmittingAuth(false);
-            return;
-          }
-        } catch {
-          setAuthError('Unable to verify Security PIN. Please try again.');
-          setIsSubmittingAuth(false);
-          return;
-        }
-        setIsSubmittingAuth(false);
-      }
-
-      if (!matched && newMerchantName.trim()) {
-        const chosenPin = passcode.trim();
-        if (chosenPin.length < 6) {
-          setAuthError('Security PIN must be at least 6 characters.');
-          return;
-        }
-        if (await ensureSupabaseConfigured()) {
-          setAuthMode('cloud');
-          setCloudAuthType('signup');
-          setAuthError('Create and verify a Cloud Account before registering a new business.');
-          return;
-        }
-        matched = buildQuickMerchant(newMerchantName.trim(), newMerchantCountry, undefined, phone);
-        const addRes = await onAddBusiness?.(matched);
-        if (addRes && addRes.syncedToCloud === false && addRes.error) {
-          setAuthError(addRes.error);
-          return;
-        }
-        const regRes = await registerBusinessPin(matched.id, chosenPin);
-        if (!regRes.ok) {
-          setAuthError(regRes.error || 'Could not register Security PIN on the server.');
-          return;
-        }
-      }
-
-      if (!matched) {
-        setAuthError('Please enter your enterprise details to continue.');
-        return;
-      }
-
-      onSyncUserRecord?.({
-        role: 'merchant',
-        name: matched.name,
-        email: matched.email,
-        phone: phone || matched.whatsappNumber,
-        country: matched.country,
-        businessId: matched.id,
-      });
-
-      setSignedIn(true);
-      setTimeout(() => {
-        onLoginSuccess('merchant', matched);
-        onNavigate('sme-hub');
-      }, 650);
-    } else {
-      const name = buyerOrg.trim() || 'Pan-African Commercial Buyer';
-      setIsSubmittingAuth(true);
-      try {
-        const res = await fetch('/api/auth/buyer-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && typeof data?.token === 'string') {
-          setAppSessionToken(data.token);
-        }
-      } catch {
-        // Proceed gracefully if network unavailable
-      } finally {
-        setIsSubmittingAuth(false);
-      }
-      onSyncUserRecord?.({
-        role: 'buyer',
-        name,
-        phone,
-        country: newMerchantCountry,
-      });
-      setSignedIn(true);
-      setTimeout(() => {
-        onLoginSuccess('buyer', undefined, name);
-        onNavigate('marketplace');
-      }, 650);
     }
   };
 
@@ -489,7 +371,6 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
             setPendingVerificationEmail(null);
             setPendingVerifyEmail(null);
             setVerifyNotice(null);
-            setAuthMode('cloud');
             setCloudAuthType('signin');
             setCloudEmail(targetEmail);
             setAuthError('');
@@ -497,7 +378,6 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
           onChangeEmail={(targetEmail) => {
             setPendingVerifyEmail(null);
             setVerifyNotice(null);
-            setAuthMode('cloud');
             setCloudAuthType('signup');
             setCloudEmail(targetEmail);
             setAuthError('');
@@ -554,42 +434,6 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
             {t.verifiedBusiness}
           </button>
         </div>
-
-        {/* Authentication Method Switcher */}
-        <div className="pt-2">
-          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-neutral-900">
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('standard');
-                setAuthError('');
-              }}
-              className={`py-2 px-3 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                authMode === 'standard'
-                  ? 'bg-white text-black shadow-md'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span>Direct PIN</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode('cloud');
-                setAuthError('');
-              }}
-              className={`py-2 px-3 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                authMode === 'cloud'
-                  ? 'bg-white text-black shadow-md'
-                  : 'text-neutral-400 hover:text-white'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-              <span>Cloud</span>
-            </button>
-          </div>
-        </div>
       </div>
 
       {signedIn ? (
@@ -598,24 +442,30 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
           animate={{ opacity: 1, scale: 1 }}
           className="bg-neutral-950 rounded-3xl p-8 text-center space-y-3 shadow-2xl"
         >
-          <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto animate-pulse" />
+          <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
           <h3 className="text-base font-bold text-white">Authentication Verified</h3>
           <p className="text-xs text-neutral-400">
-            Authenticated via {authMode === 'cloud' ? 'Cloud Real-Time Auth' : 'Verified Directory PIN'}. Routing to your dashboard...
+            Signed in with your verified account. Routing to your dashboard...
           </p>
         </motion.div>
-      ) : authMode === 'cloud' ? (
+      ) : (
         <form
           onSubmit={handleCloudAuth}
           className="bg-neutral-950 rounded-3xl p-6 sm:p-8 space-y-4 shadow-2xl text-xs"
         >
-          <div className="flex items-center justify-between pb-1 border-b border-neutral-900">
-            <span className="font-bold text-white">Cloud</span>
+          <div className="flex items-center justify-between pb-2">
+            <span className="font-bold text-white flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <span>Cloud Account</span>
+            </span>
             <div className="flex gap-1 text-[11px]">
               <button
                 type="button"
-                onClick={() => setCloudAuthType('signin')}
-                className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                onClick={() => {
+                  setCloudAuthType('signin');
+                  setAuthError('');
+                }}
+                className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
                   cloudAuthType === 'signin' ? 'bg-neutral-800 text-white font-bold' : 'text-neutral-400 hover:text-white'
                 }`}
               >
@@ -623,8 +473,11 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setCloudAuthType('signup')}
-                className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                onClick={() => {
+                  setCloudAuthType('signup');
+                  setAuthError('');
+                }}
+                className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
                   cloudAuthType === 'signup' ? 'bg-neutral-800 text-white font-bold' : 'text-neutral-400 hover:text-white'
                 }`}
               >
@@ -633,8 +486,13 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
             </div>
           </div>
 
+          <div className="h-px bg-neutral-900" />
+
           {(authError || authCallbackError) && (
-            <div className="p-3 rounded-xl bg-red-950/60 ring-1 ring-inset ring-red-800/40 text-red-300 text-xs">
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-red-950/60 ring-1 ring-inset ring-red-800/40 text-red-300 text-xs leading-relaxed"
+            >
               {authError || authCallbackError}
             </div>
           )}
@@ -648,7 +506,7 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
                 value={newMerchantName}
                 onChange={(e) => setNewMerchantName(e.target.value)}
                 placeholder="e.g. Luanda Food Packaging SARL"
-                className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl font-medium focus:ring-1 focus:ring-white outline-none"
+                className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl font-medium focus-visible:ring-2 focus-visible:ring-white"
               />
             </div>
           )}
@@ -662,7 +520,7 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
                 value={buyerOrg}
                 onChange={(e) => setBuyerOrg(e.target.value)}
                 placeholder="e.g. African Commercial Enterprise Ltd"
-                className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl font-medium focus:ring-1 focus:ring-white outline-none"
+                className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl font-medium focus-visible:ring-2 focus-visible:ring-white"
               />
             </div>
           )}
@@ -674,10 +532,11 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
               <input
                 type="email"
                 required
+                autoComplete="email"
                 value={cloudEmail}
                 onChange={(e) => setCloudEmail(e.target.value)}
                 placeholder="user@company.co.za"
-                className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus:ring-1 focus:ring-white outline-none"
+                className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus-visible:ring-2 focus-visible:ring-white"
               />
             </div>
           </div>
@@ -690,10 +549,11 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
                 type="password"
                 required
                 minLength={6}
+                autoComplete={cloudAuthType === 'signup' ? 'new-password' : 'current-password'}
                 value={cloudPassword}
                 onChange={(e) => setCloudPassword(e.target.value)}
                 placeholder="••••••••••••"
-                className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus:ring-1 focus:ring-white outline-none"
+                className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus-visible:ring-2 focus-visible:ring-white"
               />
             </div>
           </div>
@@ -705,126 +565,18 @@ export const EnterDirectoryPage: React.FC<EnterDirectoryPageProps> = ({
           >
             {isSubmittingAuth ? (
               <span className="flex items-center gap-2">
-                <span className="w-3.5 h-3.5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                <span className="w-3.5 h-3.5 rounded-full bg-black/25 animate-pulse" />
                 Connecting to Cloud...
               </span>
             ) : (
               <>
-                <span>{cloudAuthType === 'signup' ? 'Create Cloud Account' : 'Continue to Cloud'}</span>
+                <span>{cloudAuthType === 'signup' ? 'Create Cloud Account' : 'Sign In'}</span>
                 <ArrowRight className="w-4 h-4" />
               </>
             )}
           </button>
-        </form>
-      ) : (
-        <form
-          onSubmit={handleSignIn}
-          className="bg-neutral-950 rounded-3xl p-6 sm:p-8 space-y-4 shadow-2xl text-xs"
-        >
-          {authError && (
-            <div className="p-3 rounded-xl bg-red-950/60 border border-red-800/40 text-red-300 text-xs">
-              {authError}
-            </div>
-          )}
 
-          {role === 'merchant' ? (
-            businesses.length > 0 ? (
-              <div>
-                <label className="block text-neutral-400 mb-1.5 font-medium">{t.selectVerifiedBusiness}</label>
-                <select
-                  value={selectedBizId}
-                  onChange={(e) => setSelectedBizId(e.target.value)}
-                  className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl cursor-pointer"
-                >
-                  {businesses.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name} ({b.country})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-neutral-400 mb-1 font-medium">Enterprise Legal Name</label>
-                  <input
-                    type="text"
-                    required
-                    value={newMerchantName}
-                    onChange={(e) => setNewMerchantName(e.target.value)}
-                    placeholder="e.g. Luanda Food Packaging SARL"
-                    className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl font-medium focus:ring-1 focus:ring-white outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-neutral-400 mb-1 font-medium">Operating Country (All 54 African Nations)</label>
-                  <select
-                    value={newMerchantCountry}
-                    onChange={(e) => setNewMerchantCountry(e.target.value)}
-                    className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl cursor-pointer"
-                  >
-                    {ALL_AFRICAN_COUNTRIES.map((c) => (
-                      <option key={c.code} value={c.name}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )
-          ) : (
-            <div>
-              <label className="block text-neutral-400 mb-1.5 font-medium">{t.buyerOrgName}</label>
-              <input
-                type="text"
-                required
-                value={buyerOrg}
-                onChange={(e) => setBuyerOrg(e.target.value)}
-                placeholder="e.g. African Commercial Enterprise Ltd"
-                className="w-full bg-neutral-900 text-white px-3.5 py-2.5 rounded-xl font-medium focus:ring-1 focus:ring-white outline-none"
-              />
-            </div>
-          )}
-
-          <div>
-            <label className="block text-neutral-400 mb-1.5 font-medium">{t.phoneWhatsApp}</label>
-            <div className="relative">
-              <Phone className="w-4 h-4 text-neutral-500 absolute left-3 top-3 pointer-events-none" />
-              <input
-                type="tel"
-                required
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="+244 923 000 000"
-                className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus:ring-1 focus:ring-white outline-none"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-neutral-400 mb-1.5 font-medium">{t.pinPasscode}</label>
-            <div className="relative">
-              <Lock className="w-4 h-4 text-neutral-500 absolute left-3 top-3 pointer-events-none" />
-              <input
-                type="password"
-                required
-                value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
-                placeholder="Enter Security PIN"
-                className="w-full bg-neutral-900 text-white pl-9 pr-3.5 py-2.5 rounded-xl font-mono focus:ring-1 focus:ring-white outline-none"
-              />
-            </div>
-          </div>
-
-          <button
-            type="submit"
-            className="w-full bg-white text-black hover:bg-neutral-200 font-bold py-3 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2 mt-2 shadow-lg"
-          >
-            <span>{t.enterDirectoryPortal}</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
-
-          <div className="pt-2 text-center space-y-1">
+          <div className="pt-2 text-center">
             <span className="text-neutral-500">{t.needToRegister} </span>
             <button
               type="button"

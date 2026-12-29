@@ -19,15 +19,20 @@ const isProduction = process.env.NODE_ENV === 'production';
 const geminiKey = process.env.GEMINI_API_KEY;
 const supabaseUrl = (
   process.env.VITE_SUPABASE_URL ||
+  process.env.SUPABASE_PROJECT_URL ||
   process.env.Supabase_project_url ||
   process.env.SUPABASE_URL ||
+  process.env.NEXT_PUBLIC_SUPABASE_URL ||
   ''
 ).trim();
 const supabaseAnonKey = (
   process.env.VITE_SUPABASE_ANON_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
   process.env.Supabase_anon_key ||
   process.env.Supabase_publishable_key ||
-  process.env.SUPABASE_ANON_KEY ||
+  process.env.SUPABASE_PUBLISHABLE_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   ''
 ).trim();
 const supabaseServiceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -775,167 +780,20 @@ app.post('/api/admin/rotate-sessions', requireAdminAuth, (req, res) => {
 });
 
 // ==============================================================================
-// SERVER-SIDE MERCHANT PIN HASHING, VERIFICATION & BUYER SESSION ENDPOINTS
+// RETIRED DIRECT PIN ENDPOINTS (Replaced by verified email & password auth)
 // ==============================================================================
-app.post('/api/merchant/register-pin', claimLimiter, async (req, res) => {
-  try {
-    const businessId = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : '';
-    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-
-    if (!businessId || businessId.length > 120 || pin.length < 6 || pin.length > 64) {
-      return res.status(400).json({ error: 'Valid businessId and PIN (6-64 chars) are required.' });
-    }
-
-    const authHeader = req.headers.authorization || '';
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    let persistedToCloud = false;
-
-    // When Supabase service_role is configured, always enforce authenticated ownership
-    // against the persisted business row before storing a PIN hash or issuing a merchant token.
-    if (supabaseUrl && supabaseServiceRoleKey) {
-      const sbUser = bearer ? await verifySupabaseBearerToken(bearer) : null;
-      if (!sbUser) {
-        return res.status(401).json({
-          error: 'Authenticated account session is required to register a Security PIN.',
-        });
-      }
-
-      const bizCheck = await supabaseServiceFetch(
-        `businesses?id=eq.${encodeURIComponent(businessId)}&select=id,owner_id&limit=1`
-      );
-      if (!bizCheck.ok) {
-        return res.status(502).json({ error: 'Unable to verify business ownership with database.' });
-      }
-      const row = Array.isArray(bizCheck.data) ? bizCheck.data[0] : null;
-      if (!row) {
-        return res.status(404).json({
-          error: 'Business listing not found. Save the listing before registering its Security PIN.',
-        });
-      }
-      if (!row.owner_id || row.owner_id !== sbUser.id) {
-        auditLog('merchant_pin_register_forbidden', req, { businessId, userId: sbUser.id });
-        return res.status(403).json({ error: 'Only the business owner can set this Security PIN.' });
-      }
-
-      const existingSecret = await supabaseServiceFetch(
-        `business_pin_secrets?business_id=eq.${encodeURIComponent(businessId)}&select=business_id&limit=1`
-      );
-      if (existingSecret.ok && Array.isArray(existingSecret.data) && existingSecret.data.length > 0) {
-        return res.status(409).json({
-          error: 'Security PIN already set. Request rotation via the Super Admin portal.',
-        });
-      }
-
-      const rpcRes = await supabaseServiceFetch('rpc/set_business_security_pin', {
-        method: 'POST',
-        body: { p_business_id: businessId, p_pin: pin },
-      });
-      if (!rpcRes.ok) {
-        return res.status(502).json({ error: 'Failed to persist hashed Security PIN in database.' });
-      }
-      persistedToCloud = true;
-    } else if (supabaseUrl && supabaseAnonKey && isProduction) {
-      return res.status(503).json({
-        error: 'Server credential storage is not configured.',
-      });
-    } else {
-      // Local/preview mode without Supabase service_role: one-time registration per businessId
-      if (merchantPinStore.has(businessId)) {
-        return res.status(409).json({
-          error: 'Security PIN is already registered for this business.',
-        });
-      }
-    }
-
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hashHex = hashSecretScrypt(pin, salt).toString('hex');
-    merchantPinStore.set(businessId, {
-      salt,
-      hashHex,
-      updatedAt: new Date().toISOString(),
-    });
-
-    const token = signSessionToken(`merchant:${businessId}`, 'merchant', 14400, businessId);
-    auditLog('merchant_pin_registered', req, { businessId, persistedToCloud });
-    return res.json({ ok: true, persistedToCloud, token });
-  } catch (err) {
-    console.error('Error in /api/merchant/register-pin:', err);
-    return res.status(500).json({ error: 'Failed to register Security PIN' });
-  }
+app.post('/api/merchant/register-pin', claimLimiter, (_req, res) => {
+  return res.status(410).json({
+    ok: false,
+    error: 'Direct PIN authentication has been removed. Please use verified email and password sign-in.',
+  });
 });
 
-app.post('/api/merchant/verify-pin', pinVerifyLimiter, async (req, res) => {
-  try {
-    const businessId = typeof req.body?.businessId === 'string' ? req.body.businessId.trim() : '';
-    const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
-
-    if (!businessId || !rawPin) {
-      return res.status(400).json({ error: 'Business ID and Security PIN are required.' });
-    }
-
-    const lockedSec = isLockedOut(businessPinLockoutMap, businessId);
-    if (lockedSec > 0) {
-      auditLog('merchant_pin_locked_out', req, { businessId, retryAfterSec: lockedSec });
-      return res.status(429).json({
-        error: `PIN verification locked due to too many failed attempts. Retry in ${lockedSec} seconds.`,
-      });
-    }
-
-    // 1. Check Supabase service_role RPC if configured
-    if (supabaseUrl && supabaseServiceRoleKey) {
-      const rpcRes = await supabaseServiceFetch('rpc/verify_business_pin', {
-        method: 'POST',
-        body: { p_business_id: businessId, p_pin: rawPin },
-      });
-      if (!rpcRes.ok && typeof rpcRes.error === 'string' && rpcRes.error.toLowerCase().includes('locked')) {
-        auditLog('merchant_pin_locked_supabase', req, { businessId });
-        return res.status(429).json({
-          valid: false,
-          error: 'PIN verification temporarily locked due to repeated failed attempts. Retry in 15 minutes.',
-        });
-      }
-      if (rpcRes.ok && typeof rpcRes.data === 'boolean') {
-        if (rpcRes.data === true) {
-          clearAuthFailures(businessPinLockoutMap, businessId);
-          const token = signSessionToken(`merchant:${businessId}`, 'merchant', 14400, businessId);
-          auditLog('merchant_pin_verified_supabase', req, { businessId });
-          return res.json({ valid: true, token });
-        }
-        const failRes = recordAuthFailure(businessPinLockoutMap, businessId);
-        auditLog('merchant_pin_rejected_supabase', req, { businessId, locked: failRes.locked });
-        return res.status(401).json({ valid: false, error: 'Invalid Security PIN.' });
-      }
-      // Fail closed when Supabase credential store is configured rather than trusting in-memory fallback
-      return res.status(503).json({ valid: false, error: 'PIN verification service temporarily unavailable.' });
-    }
-
-    // 2. Check server-side salted scrypt hash store (exact match, constant-time, no fallback)
-    const record = merchantPinStore.get(businessId);
-    if (!record) {
-      const failRes = recordAuthFailure(businessPinLockoutMap, businessId);
-      auditLog('merchant_pin_not_found', req, { businessId, locked: failRes.locked });
-      return res.status(401).json({
-        valid: false,
-        error: 'Invalid Security PIN or PIN requires rotation via Super Admin.',
-      });
-    }
-
-    const storedBuf = Buffer.from(record.hashHex, 'hex');
-    const matches = verifySecretScrypt(rawPin, record.salt, storedBuf);
-    if (!matches) {
-      const failRes = recordAuthFailure(businessPinLockoutMap, businessId);
-      auditLog('merchant_pin_mismatch', req, { businessId, locked: failRes.locked });
-      return res.status(401).json({ valid: false, error: 'Invalid Security PIN.' });
-    }
-
-    clearAuthFailures(businessPinLockoutMap, businessId);
-    const token = signSessionToken(`merchant:${businessId}`, 'merchant', 14400, businessId);
-    auditLog('merchant_pin_verified', req, { businessId });
-    return res.json({ valid: true, token });
-  } catch (err) {
-    console.error('Error in /api/merchant/verify-pin:', err);
-    return res.status(500).json({ valid: false, error: 'PIN verification failed' });
-  }
+app.post('/api/merchant/verify-pin', pinVerifyLimiter, (_req, res) => {
+  return res.status(410).json({
+    valid: false,
+    error: 'Direct PIN authentication has been removed. Please sign in with your verified email and password.',
+  });
 });
 
 app.post('/api/auth/buyer-session', pinVerifyLimiter, (req, res) => {
@@ -1593,41 +1451,11 @@ app.post('/api/admin/claims/:id/reject', requireAdminAuth, async (req, res) => {
   return res.json({ ok: true, persistedToCloud });
 });
 
-app.post('/api/admin/businesses/:id/rotate-pin', requireAdminAuth, async (req, res) => {
-  const businessId = req.params.id;
-  if (!isValidEntityId(businessId)) {
-    return res.status(400).json({ error: 'Invalid business ID.' });
-  }
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += chars.charAt(crypto.randomInt(0, chars.length));
-  }
-  const freshPin = `AFR-${code}`;
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hashHex = hashSecretScrypt(freshPin, salt).toString('hex');
-  merchantPinStore.set(businessId, { salt, hashHex, updatedAt: new Date().toISOString() });
-  clearAuthFailures(businessPinLockoutMap, businessId);
-
-  let persistedToCloud = false;
-  if (supabaseUrl && supabaseServiceRoleKey) {
-    const rpcRes = await supabaseServiceFetch('rpc/set_business_security_pin', {
-      method: 'POST',
-      body: { p_business_id: businessId, p_pin: freshPin },
-    });
-    persistedToCloud = rpcRes.ok;
-    if (!rpcRes.ok) {
-      auditLog('admin_rotate_business_pin_failed', req, { businessId });
-      return res.status(502).json({
-        ok: false,
-        persistedToCloud: false,
-        error: rpcRes.error || 'Failed to persist rotated PIN in database.',
-      });
-    }
-  }
-
-  auditLog('admin_rotate_business_pin', req, { businessId, persistedToCloud });
-  return res.json({ ok: true, oneTimePin: freshPin, persistedToCloud });
+app.post('/api/admin/businesses/:id/rotate-pin', requireAdminAuth, (_req, res) => {
+  return res.status(410).json({
+    ok: false,
+    error: 'Direct PIN authentication has been retired. Merchants authenticate using verified email and password accounts.',
+  });
 });
 
 function buildAdminBusinessDbPayload(b: any): Record<string, any> {

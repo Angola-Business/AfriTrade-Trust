@@ -68,9 +68,10 @@ export async function getSupabase(): Promise<SupabaseClient | null> {
 
   try {
     const res = await fetch('/api/supabase/config');
-    if (res.ok) {
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
-      if (data.url && data.anonKey) {
+      if (data?.url && data?.anonKey) {
         configuredUrl = data.url;
         configuredAnonKey = data.anonKey;
         cachedClient = createClient(configuredUrl, configuredAnonKey, {
@@ -379,7 +380,12 @@ export async function signUpWithSupabase(
 ): Promise<{ user: User | null; session: Session | null; error: string | null }> {
   const client = await getSupabase();
   if (!client) {
-    return { user: null, session: null, error: 'Supabase is not configured' };
+    return {
+      user: null,
+      session: null,
+      error:
+        'Cloud authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your hosting environment variables and redeploy.',
+    };
   }
 
   const { data, error } = await client.auth.signUp({
@@ -431,7 +437,12 @@ export async function signInWithSupabase(
 ): Promise<{ user: User | null; session: Session | null; error: string | null }> {
   const client = await getSupabase();
   if (!client) {
-    return { user: null, session: null, error: 'Supabase is not configured' };
+    return {
+      user: null,
+      session: null,
+      error:
+        'Cloud authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your hosting environment variables and redeploy.',
+    };
   }
 
   const { data, error } = await client.auth.signInWithPassword({
@@ -1044,71 +1055,6 @@ async function getCurrentAuthUserId(client: SupabaseClient): Promise<string | nu
     return data?.user?.id || null;
   } catch {
     return null;
-  }
-}
-
-/**
- * Registers a hashed Security PIN on the server for a newly onboarded business.
- */
-export async function registerBusinessPin(
-  businessId: string,
-  pin: string
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const headers = await getAuthHeaders();
-    const res = await fetch('/api/merchant/register-pin', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...headers,
-      },
-      body: JSON.stringify({ businessId, pin }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return { ok: false, error: data?.error || 'Could not register Security PIN.' };
-    }
-    if (typeof data?.token === 'string') {
-      setAppSessionToken(data.token);
-    }
-    return { ok: true };
-  } catch (err: any) {
-    return { ok: false, error: err?.message || 'Network error registering Security PIN.' };
-  }
-}
-
-/**
- * Verifies a merchant's Security PIN strictly server-side against its salted hash.
- * Case-sensitive, constant-time, and rate/attempt limited on the server.
- */
-export async function verifyBusinessPin(
-  businessId: string,
-  enteredPin: string
-): Promise<{ valid: boolean; error?: string }> {
-  const cleanEntered = enteredPin.trim();
-  if (!businessId || !cleanEntered) {
-    return { valid: false, error: 'Security PIN is required.' };
-  }
-
-  try {
-    const res = await fetch('/api/merchant/verify-pin', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ businessId, pin: cleanEntered }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok && data?.valid === true) {
-      if (typeof data?.token === 'string') {
-        setAppSessionToken(data.token);
-      }
-      return { valid: true };
-    }
-    return {
-      valid: false,
-      error: data?.error || 'Invalid Security PIN for the selected business.',
-    };
-  } catch {
-    return { valid: false, error: 'Unable to reach PIN verification service.' };
   }
 }
 

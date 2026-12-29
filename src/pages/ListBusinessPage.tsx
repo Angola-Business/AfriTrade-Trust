@@ -11,7 +11,6 @@ import {
   Image as ImageIcon,
   Camera,
   X,
-  Copy,
   AlertTriangle,
   Lock,
   Mail,
@@ -42,9 +41,8 @@ import {
   getPendingVerificationEmail,
   setPendingVerificationEmail,
   subscribeToSupabaseAuth,
-  registerBusinessPin,
 } from '../utils/supabaseClient';
-import { generateRandomPin, generateEntityId } from '../utils/superAdminStorage';
+import { generateEntityId } from '../utils/superAdminStorage';
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_RAW_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -190,13 +188,10 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
   const authStageRef = useRef<OnboardingAuthStage>(authStage);
   authStageRef.current = authStage;
 
-  // Security PIN / One-Time View & Cloud Sync Status State
+  // Submission & Cloud Sync Status State
   const [submitted, setSubmitted] = useState(false);
   const [submittedBusiness, setSubmittedBusiness] = useState<BusinessListing | null>(null);
   const [publishStatus, setPublishStatus] = useState<BusinessPublishResult | null>(null);
-  const [generatedSecurityPin, setGeneratedSecurityPin] = useState<string>('');
-  const [copiedPin, setCopiedPin] = useState(false);
-  const [acknowledgedPinSaved, setAcknowledgedPinSaved] = useState(false);
   const [formNotice, setFormNotice] = useState<string | null>(null);
 
   const selectedCountryData = getAfricanCountryByName(country);
@@ -532,10 +527,6 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
 
       const currentSessionEmail = user.email;
 
-      // Generate one-time CSPRNG PIN / Security Code (hashed server-side, never stored plaintext in listing)
-      const securityPin = generateRandomPin();
-      setGeneratedSecurityPin(securityPin);
-
       const resolvedContactEmail = email.trim() || currentSessionEmail || 'contact@afritradeos.co.za';
 
       const newBusinessId = generateEntityId('biz-user');
@@ -606,12 +597,6 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
       };
 
       const addResult = await onAddBusiness(newBusiness);
-      if (addResult?.syncedToCloud) {
-        const pinReg = await registerBusinessPin(newBusiness.id, securityPin);
-        if (!pinReg.ok) {
-          setFormNotice(pinReg.error || 'Listing published, but Security PIN registration could not complete.');
-        }
-      }
       setSubmittedBusiness(newBusiness);
 
       if (addResult && addResult.syncedToCloud) {
@@ -670,9 +655,6 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
         : await onAddBusiness(verifiedBiz);
 
       if (res && res.syncedToCloud) {
-        if (generatedSecurityPin) {
-          await registerBusinessPin(verifiedBiz.id, generatedSecurityPin);
-        }
         setSubmittedBusiness(verifiedBiz);
         setPublishStatus({
           syncedToCloud: true,
@@ -690,12 +672,6 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
     } finally {
       setIsRetryingSync(false);
     }
-  };
-
-  const handleCopyPin = () => {
-    navigator.clipboard.writeText(generatedSecurityPin);
-    setCopiedPin(true);
-    setTimeout(() => setCopiedPin(false), 2500);
   };
 
   const showVerifiedBanner = (emailJustVerified || localJustVerified) && !submitted;
@@ -1269,73 +1245,20 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
             </div>
           )}
 
-          {/* ONE-TIME SECURITY PIN CREDENTIAL CARD */}
-          <div className="p-5 sm:p-6 bg-black rounded-2xl border border-amber-500/40 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between pb-2 border-b border-neutral-900">
-              <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider">
-                <Lock className="w-4 h-4" />
-                <span>One-Time Security PIN / Security Code</span>
-              </div>
-              <span className="text-[10px] font-mono bg-amber-500/10 text-amber-300 px-2.5 py-0.5 rounded-full font-bold">
-                One View Only
-              </span>
+          <div className="p-5 sm:p-6 bg-black rounded-2xl ring-1 ring-inset ring-neutral-900 space-y-2">
+            <div className="flex items-center gap-2 text-white text-xs font-bold">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <span>Secured by Your Verified Account</span>
             </div>
-
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-4 py-2">
-              <div className="w-full sm:w-auto text-center sm:text-left">
-                <span className="text-[11px] text-neutral-400 font-mono block">Your Enterprise PIN Code</span>
-                <div className="text-2xl sm:text-3xl font-mono font-extrabold tracking-widest text-white select-all mt-1">
-                  {generatedSecurityPin}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleCopyPin}
-                className="w-full sm:w-auto px-5 py-3 bg-white text-black hover:bg-neutral-200 rounded-xl font-bold text-xs transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-md shrink-0"
-              >
-                {copiedPin ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>PIN Copied!</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-4 h-4" />
-                    <span>Copy PIN Code</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {/* Warning Note */}
-            <div className="p-3.5 bg-neutral-900/90 rounded-xl text-neutral-300 text-xs space-y-1.5 border border-neutral-800">
-              <div className="flex items-center gap-2 text-amber-400 font-bold text-[11px]">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>Action Required: Save in a Safe Folder Now</span>
-              </div>
-              <p className="text-[11px] text-neutral-400 leading-relaxed">
-                This PIN / Security Code is visible <strong>one time only</strong>. Please copy it immediately and store it in a safe folder, password manager, or secure private document. You will need this PIN to authenticate as a merchant and manage your digital storefront.
-              </p>
-            </div>
-
-            {/* Checkbox Acknowledgment */}
-            <div className="pt-1 flex items-start gap-2.5 text-left">
-              <input
-                type="checkbox"
-                id="pin-ack-check"
-                checked={acknowledgedPinSaved}
-                onChange={(e) => setAcknowledgedPinSaved(e.target.checked)}
-                className="mt-0.5 w-4 h-4 accent-white rounded cursor-pointer"
-              />
-              <label htmlFor="pin-ack-check" className="text-xs text-neutral-300 cursor-pointer select-none">
-                I have copied and safely saved this PIN / Security Code in a safe folder.
-              </label>
-            </div>
+            <p className="text-xs text-neutral-400 leading-relaxed">
+              Manage your storefront and edit this listing anytime by signing in with{' '}
+              <span className="font-mono text-neutral-200">{authSessionEmail || accountEmail || submittedBusiness?.email}</span>{' '}
+              and your account password.
+            </p>
           </div>
 
           {formNotice && (
-            <div className="p-3 rounded-xl bg-amber-950/60 border border-amber-700/40 text-amber-200 text-xs text-center">
+            <div className="p-3 rounded-xl bg-amber-950/60 ring-1 ring-inset ring-amber-700/40 text-amber-200 text-xs text-center">
               {formNotice}
             </div>
           )}
@@ -1343,10 +1266,6 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
           <div className="pt-2 flex flex-col sm:flex-row justify-center gap-3">
             <button
               onClick={() => {
-                if (!acknowledgedPinSaved && !copiedPin) {
-                  setFormNotice('Please copy your Security PIN and confirm you have saved it in a safe folder.');
-                  return;
-                }
                 setFormNotice(null);
                 onNavigate('explore');
               }}
@@ -1357,14 +1276,10 @@ export const ListBusinessPage: React.FC<ListBusinessPageProps> = ({
             </button>
             <button
               onClick={() => {
-                if (!acknowledgedPinSaved && !copiedPin) {
-                  setFormNotice('Please copy your Security PIN and confirm you have saved it in a safe folder.');
-                  return;
-                }
                 setFormNotice(null);
                 onNavigate('sme-hub');
               }}
-              className="bg-neutral-900 text-white hover:bg-neutral-800 text-xs font-semibold px-6 py-3 rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2 border border-neutral-800"
+              className="bg-neutral-900 text-white hover:bg-neutral-800 text-xs font-semibold px-6 py-3 rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2"
             >
               <span>{t.manageStorefront}</span>
             </button>
